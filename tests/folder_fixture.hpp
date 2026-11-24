@@ -24,17 +24,29 @@ inline void folder_start(Bytes& out, std::string_view group) {
     byte_value(out, 0x9a, group);
     out.push_back(0xc1);
 }
-inline void record_start(Bytes& out, bool first, std::string_view name, unsigned declared, bool with_attributes = true) {
+inline void record_start(Bytes& out, bool first, std::string_view name, unsigned declared, bool with_attributes = true,
+                         unsigned created = 0, unsigned modified = 0, unsigned flags = 0) {
     out.push_back(first ? 0xc2 : 0xe2);
     byte_value(out, 0x9a, name);
-    out.insert(out.end(), {0x82, 0x81, 0x82, 0x81});
-    if (with_attributes) out.insert(out.end(), {0x82, 0x81});
+    const auto attribute = [&](unsigned value) {
+        if (!value) out.insert(out.end(), {0x82, 0x81});
+        else { out.insert(out.end(), {0x82, 0x8f}); le(out, value, 4); }
+    };
+    attribute(created);
+    attribute(modified);
+    if (with_attributes) attribute(flags);
     out.insert(out.end(), {0x82, 0x8f});
     le(out, declared, 4);
     out.insert(out.end(), {0x82, 0xc1});
 }
 inline void folder_end(Bytes& out) { out.insert(out.end(), {0x20, 0x20, 0x20}); }
 inline void users(Bytes& out) { byte_value(out, 0xfa, "Users"); }
+inline Bytes cf_version(bool wide) {
+    const std::string_view text = wide ? "\xef\xbb\xbf{\r\n{216,0,\r\n{80327,0}\r\n}\r\n}"
+                                      : "\xef\xbb\xbf{\r\n{216,0}\r\n}";
+    const auto wrapped = dt(Bytes(text.begin(), text.end()));
+    return {wrapped.begin() + 9, wrapped.end()};
+}
 inline Bytes folders(unsigned declared = 10, bool with_boundary = true) {
     auto out = prefix(true);
     folder_start(out, "Config");

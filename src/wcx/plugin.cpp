@@ -1,11 +1,12 @@
-#include "wcx/sdk.hpp"
+#include "wcx/catalog.hpp"
+#include "dt/extension_registry.hpp"
 #include "windows/storage.hpp"
 #include <algorithm>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <new>
 #include <set>
+#include <string_view>
 
 namespace {
 using namespace wcx;
@@ -70,17 +71,37 @@ struct ArchiveLock {
     ~ArchiveLock() { CloseHandle(handle); }
     ArchiveLock(const ArchiveLock&) = delete;
 };
-struct Item {
-    std::wstring path;
-    bool directory;
-    std::uint64_t offset = 0, size = 0;
+struct OrdinalLess {
+    bool operator()(std::wstring_view a, std::wstring_view b) const noexcept {
+        return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+    }
 };
+using RootNames = std::set<std::wstring, OrdinalLess>;
+std::optional<std::wstring> extension_name(const dt::ExtensionRow& row, bool saved, const RootNames& roots) {
+    const std::wstring stem(row.name.begin(), row.name.end()), id(row.id.begin(), row.id.end());
+    const auto* suffix = saved ? L"Save.cfe" : L".cfe";
+    const auto available = [&](const std::wstring& path) {
+        return dtwin::valid_member_component(path) && roots.count(path) == 0;
+    };
+    if (dtwin::valid_member_component(stem)) {
+        auto name = stem + suffix;
+        if (dtwin::valid_member_component(name)) {
+            if (!roots.count(name)) return name;
+            name = stem + L'.' + id + suffix;
+            if (dtwin::valid_member_component(name)) return roots.count(name) ? std::nullopt : std::optional<std::wstring>(std::move(name));
+        }
+    }
+    auto name = id + suffix;
+    if (available(name)) return name;
+    return std::nullopt;
+}
 struct Context {
     const int mode;
     ArchiveLock source_lock;
     dt::Reader reader;
     std::unique_ptr<dtwin::Spool> spool;
     std::vector<Item> items;
+    std::vector<dt::CfPlan> virtual_plans;
     std::size_t cursor = 0;
     int failure = 0;
     bool indexed = false, pending = false;
@@ -122,8 +143,11 @@ struct Context {
             store = std::make_unique<dtwin::Spool>();
             sink = [&store](const auto* data, auto n){ store->append(data, n); };
         }
-        const auto files = dt::scan_folders(reader, sink);
-        reader.set_checkpoint({});
+        dt::CasCollector cas;
+        dt::FolderBoundary boundary{};
+        const auto files = dt::scan_folders(reader, sink, {
+            [&](const dt::Entry& entry, auto i) { return cas.begin(entry, i); }, [&] { cas.end(); }
+        }, &boundary);
         check_scan_cancel();
         auto names = dtwin::member_paths(files);
         std::vector<Item> catalog;
@@ -138,6 +162,58 @@ struct Context {
             }
             catalog.push_back({std::move(path), false, files[i].offset, files[i].size});
         }
+        RootNames roots;
+        for (const auto& item : catalog) if (item.path.find(L'\\') == item.path.npos) roots.insert(item.path);
+        const auto add_plan = [&](std::wstring name, dt::CfPlan plan, bool cfe = false) {
+            roots.insert(name);
+            catalog.push_back({std::move(name), false, 0, plan.size(), virtual_plans.size(), cfe});
+            virtual_plans.push_back(std::move(plan));
+        };
+        for (const bool saved : {false, true}) {
+            check_scan_cancel();
+            std::wstring name = saved ? L"ConfigSave.cf" : L"Config.cf";
+            if (roots.count(name)) continue;
+            if (const auto selected = dt::select_cf(files, saved)) {
+                if (auto plan = dt::plan_cf(files, *selected)) add_plan(std::move(name), std::move(*plan));
+            }
+        }
+        std::vector<dt::ExtensionRow> extensions;
+        if (std::any_of(files.begin(), files.end(), [](const auto& e) { return e.group == u"ConfigCAS"; })) {
+            try { extensions = dt::read_extension_registry(reader, boundary, [this] { check_scan_cancel(); }); }
+            catch (const dt::Error&) { /* Unsupported optional tail must not hide Folder entries or CFs. */ }
+        }
+        reader.set_checkpoint({});
+        const auto original_items = catalog.size(), original_plans = virtual_plans.size();
+        std::size_t remaining_work = 200000, remaining_records = 100000, remaining_units = 4 * 1024 * 1024;
+        const auto add_extensions = [&](bool saved) {
+            for (const auto& extension : extensions) {
+                check_scan_cancel();
+                auto name = extension_name(extension, saved, roots);
+                if (!name) continue;
+                std::optional<dt::CfSelection> selected;
+                try { selected = dt::select_cfe(files, cas, extension, saved, &remaining_work); }
+                catch (const dt::Error& error) {
+                    if (error.fault == dt::Fault::limit) return false;
+                    throw;
+                }
+                if (!selected) continue;
+                std::size_t units = 0;
+                for (const auto& internal : selected->names) units += internal.size();
+                if (selected->indices.size() > remaining_records || units > remaining_units) return false;
+                if (auto plan = dt::plan_cf(files, *selected)) {
+                    add_plan(std::move(*name), std::move(*plan), true);
+                    remaining_records -= selected->indices.size();
+                    remaining_units -= units;
+                }
+            }
+            return true;
+        };
+        if (!add_extensions(false) || !add_extensions(true)) {
+            // Don't expose only the subset encountered before exhaustion of the optional CFE budget.
+            catalog.resize(original_items);
+            virtual_plans.erase(virtual_plans.begin() + original_plans, virtual_plans.end());
+        }
+        check_scan_cancel();
         spool = std::move(store);
         items = std::move(catalog);
         indexed = true;
@@ -179,7 +255,7 @@ void extended_header(Header& out, const Item& item, const std::basic_string<Char
 void header(tHeaderDataExW& out, const Item& item) { extended_header(out, item, item.path); }
 void header(tHeaderDataEx& out, const Item& item) { extended_header(out, item, to_ansi(item.path)); }
 void header(tHeaderData& out, const Item& item) {
-    if (item.size > static_cast<std::uint64_t>((std::numeric_limits<int>::max)())) throw Status{E_SMALL_BUF};
+    if (!fits_classic_header(item)) throw Status{E_SMALL_BUF};
     common_header(out, item, to_ansi(item.path));
     out.UnpSize = static_cast<int>(item.size);
 }
@@ -191,10 +267,25 @@ int read_header(HANDLE h, Header* out) noexcept {
     if (!out) return E_SMALL_BUF;
     try {
         ctx->index();
-        if (ctx->cursor == ctx->items.size()) return E_END_ARCHIVE;
-        header(*out, ctx->items[ctx->cursor]);
-        ctx->pending = true;
-        return 0;
+        for (;;) {
+            ctx->cursor = header_item_index<Header>(ctx->items, ctx->cursor, ctx->pending);
+            if (ctx->cursor == ctx->items.size()) return E_END_ARCHIVE;
+            const auto& item = ctx->items[ctx->cursor];
+            if constexpr (std::is_same_v<Header, tHeaderData>) {
+                // An extended header may already have exposed this item to the caller.
+                if (oversized_virtual_item(item)) return E_SMALL_BUF;
+            }
+            try {
+                header(*out, item);
+            } catch (const Status& error) {
+                if (!item.is_cfe || error.code != E_SMALL_BUF) throw;
+                if (ctx->pending) return E_SMALL_BUF;
+                ++ctx->cursor;  // An ANSI name may not fit or round-trip; leave original entries unchanged.
+                continue;
+            }
+            ctx->pending = true;
+            return 0;
+        }
     } catch (...) { return ctx->fail(exception_status()); }
 }
 fs::path target(const WCHAR* dir, const WCHAR* name) {
@@ -213,10 +304,17 @@ int process(Context& ctx, int op, const WCHAR* dir, const WCHAR* name) {
         std::unique_ptr<dtwin::Output> output;
         if (op == PK_EXTRACT) output = std::make_unique<dtwin::Output>(target(dir, name));
         auto progress_name = item.path;
-        ctx.spool->copy(item.offset, item.size, [&](const auto* data, auto n) {
+        const dt::Sink sink = [&](const auto* data, auto n) {
             if (output) output->append(data, n);
             ctx.notify(&progress_name, static_cast<int>(n));
-        });
+        };
+        if (item.plan_index) {
+            dt::write_cf(ctx.virtual_plans[*item.plan_index], [&](auto offset, auto length, const dt::Sink& copy) {
+                ctx.spool->copy(offset, length, copy);
+            }, sink);
+        } else {
+            ctx.spool->copy(item.offset, item.size, sink);
+        }
         if (!item.size) ctx.notify(&progress_name, 0);
         if (output) output->commit();
     }

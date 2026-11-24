@@ -62,19 +62,22 @@ std::u16string utf8(std::string_view bytes) {
     }
     return result;
 }
-std::uint64_t record_size(Reader& reader) {
+void record_metadata(Reader& reader, Entry& entry) {
     // Three or four scalar fields; the last one is DATASIZE.
-    std::int64_t last = 0;
-    unsigned fields = 0;
+    std::array<std::int64_t, 4> fields{};
+    std::size_t count = 0;
     for (;;) {
         expect(reader, 0x82);
         const auto field = take(reader);
         if (tag(field) == 0xc1) break;
-        if (++fields > 4) corrupt("too many Folder metadata fields");
-        last = number(field);
+        if (count == fields.size()) corrupt("too many Folder metadata fields");
+        fields[count++] = number(field);
     }
-    if (fields < 3 || last < 0) corrupt("invalid Folder record size or metadata");
-    return static_cast<std::uint64_t>(last);
+    if (count < 3 || fields[count - 1] < 0) corrupt("invalid Folder record size or metadata");
+    entry.size = static_cast<std::uint64_t>(fields[count - 1]);
+    entry.created = static_cast<std::uint64_t>(fields[0]);
+    entry.modified = static_cast<std::uint64_t>(fields[1]);
+    if (count == 4) entry.cf_flags = fields[2];
 }
 void payload(Reader& reader, std::uint64_t remaining, const Sink& sink) {
     std::size_t empty_chunks = 0;
@@ -101,7 +104,8 @@ void payload(Reader& reader, std::uint64_t remaining, const Sink& sink) {
 
 VersionSet supported_versions() noexcept { return {false, true, true}; }
 
-std::vector<Entry> scan_folders(Reader& reader, const Sink& sink) {
+std::vector<Entry> scan_folders(Reader& reader, const Sink& sink,
+                                const FolderObserver& observer, FolderBoundary* boundary) {
     if (!supported_versions()[static_cast<unsigned>(reader.version() - '1')])
         throw Error(Fault::unsupported, "DT version does not have a supported Folder layout");
     const auto first = take(reader);
@@ -124,6 +128,7 @@ std::vector<Entry> scan_folders(Reader& reader, const Sink& sink) {
         const auto group = utf8(short_bytes(reader, take(reader), 0x9a));
         expect(reader, 0xc1);
         auto record = tag(take(reader));
+        bool captured_version = false;
         if (record != 0x20) {
             if (record != 0xc2) corrupt("bad first Folder record");
             for (;;) {
@@ -131,11 +136,28 @@ std::vector<Entry> scan_folders(Reader& reader, const Sink& sink) {
                 auto name = utf8(short_bytes(reader, take(reader), 0x9a));
                 units += name.size() + group.size();
                 if (units > max_name_units) throw Error(Fault::limit, "Folder name memory limit exceeded");
-                const auto size = record_size(reader);
-                if (size > max_stored - offset) throw Error(Fault::limit, "Folder payload limit exceeded");
-                payload(reader, size, sink);
-                files.push_back({group, std::move(name), offset, size});
-                offset += size;
+                Entry entry{group, std::move(name), offset, 0};
+                record_metadata(reader, entry);
+                if (entry.size > max_stored - offset) throw Error(Fault::limit, "Folder payload limit exceeded");
+                const auto probe = observer.begin ? observer.begin(entry, files.size()) : Sink{};
+                const auto capture_version = !captured_version && entry.size <= max_cf_version && entry.name == u"version" &&
+                    (group == u"Config" || group == u"ConfigSave");
+                if (capture_version) {
+                    captured_version = true;
+                    entry.cf_version.reserve(static_cast<std::size_t>(entry.size));
+                }
+                if (capture_version || probe) {
+                    payload(reader, entry.size, [&](const auto* data, auto count) {
+                        if (capture_version) entry.cf_version.insert(entry.cf_version.end(), data, data + count);
+                        if (sink) sink(data, count);
+                        if (probe) probe(data, count);
+                    });
+                    if (probe && observer.end) observer.end();
+                } else {
+                    payload(reader, entry.size, sink);
+                }
+                offset += entry.size;
+                files.push_back(std::move(entry));
                 record = tag(take(reader));
                 if (record != 0xe2) break;
             }
@@ -146,6 +168,7 @@ std::vector<Entry> scan_folders(Reader& reader, const Sink& sink) {
     }
     if (section != "Users" && section != "UsersSpr")
         throw Error(Fault::unsupported, "unsupported section after Folder");
+    if (boundary) *boundary = section == "Users" ? FolderBoundary::users : FolderBoundary::users_spr;
     return files;
 }
 }

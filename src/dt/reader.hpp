@@ -32,10 +32,13 @@ public:
     Reader(const Reader&) = delete;
     Reader& operator=(const Reader&) = delete;
     char version() const noexcept;
-    std::optional<Token> next();
+    // Skipping text uses the declared UTF-16 length without allocating a string.
+    std::optional<Token> next(bool materialize_text = true);
     void read_blob(std::uint64_t length, const Sink& sink);
     // Optional checkpoint before each Deflate refill; it may throw to cancel the read.
     void set_checkpoint(std::function<void()> checkpoint) noexcept;
+    // The optional limit counts inflated bytes consumed from the current token boundary.
+    void set_byte_budget(std::optional<std::uint64_t> bytes) noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -1,8 +1,10 @@
-#include "folder_fixture.hpp"
+#include "registry_fixture.hpp"
+#include "wcx/catalog.hpp"
 #include "wcx/sdk.hpp"
 #include <cstring>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <type_traits>
 
 namespace fs = std::filesystem;
@@ -79,6 +81,130 @@ std::string load(const fs::path& path) {
     std::ifstream file(path, std::ios::binary);
     check(bool(file), "read extracted bytes");
     return {std::istreambuf_iterator<char>(file), {}};
+}
+fixture::Bytes configuration(bool wide, const char* saved_entry = "added", bool empty_saved = false, bool collision = false) {
+    auto out = fixture::prefix();
+    const auto version = fixture::cf_version(wide);
+    const auto add = [&](bool first, std::string_view name, std::string_view bytes) {
+        fixture::record_start(out, first, name, static_cast<unsigned>(bytes.size()));
+        fixture::byte_value(out, 0x9a, bytes);
+    };
+    fixture::folder_start(out, "Config");
+    add(true, "root", "old-config-root-data");
+    out.push_back(0x20);
+    add(false, "version", {reinterpret_cast<const char*>(version.data()), version.size()});
+    out.push_back(0x20);
+    add(false, "versions", "config-versions-data");
+    out.push_back(0x20);
+    add(false, "common", "shared-config-payload");
+    fixture::folder_end(out);
+    if (saved_entry || empty_saved) {
+        fixture::folder_start(out, "ConfigSave");
+        if (empty_saved) out.push_back(0x20);
+        else {
+            add(true, "root", "new-config-root-data");
+            out.push_back(0x20);
+            add(false, saved_entry, "added-config-payload");
+            fixture::folder_end(out);
+        }
+    }
+    if (collision) {
+        fixture::folder_start(out, "cOnFiG.Cf");
+        add(true, "ordinary", "raw-file");
+        fixture::folder_end(out);
+    }
+    fixture::users(out);
+    return out;
+}
+std::uint64_t unpacked(const tHeaderDataExW& h) {
+    return static_cast<std::uint64_t>(h.UnpSize) | (static_cast<std::uint64_t>(h.UnpSizeHigh) << 32);
+}
+std::uint64_t virtual_progress = 0;
+int WINAPI saved_progress(WCHAR* path, int n) {
+    if (!path || std::wstring_view(path) != L"ConfigSave.cf" || n <= 0) return 0;
+    virtual_progress += static_cast<unsigned>(n);
+    return 1;
+}
+int WINAPI cancel_saved(WCHAR* path, int n) { (void)saved_progress(path, n); return 0; }
+void virtual_cf_cases(const Api& api, const fs::path& base) {
+    const auto sample = base / L"virtual-fixture.dt";
+    const auto staged = base / L"virtual-output.cf";
+    const auto catalog = [&](bool expect_base, bool expect_saved, bool expect_raw_saved) {
+        Archive run(api, sample, PK_OM_LIST);
+        bool config = false, config_save = false, raw = false, raw_saved = false;
+        tHeaderDataExW h{};
+        int status;
+        while ((status = api.read(run.handle, &h)) == 0) {
+            const std::wstring_view name(h.FileName);
+            const bool dir = (h.FileAttr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (name == L"Config\\root") raw = !dir;
+            if (name == L"ConfigSave\\root") raw_saved = !dir;
+            if (name == L"Config.cf") config = !dir && unpacked(h) != 0;
+            if (name == L"ConfigSave.cf") config_save = !dir && unpacked(h) != 0;
+            run.skip();
+        }
+        check(status == E_END_ARCHIVE && config == expect_base && config_save == expect_saved && raw && raw_saved == expect_raw_saved,
+              "root virtual files and raw config members appear independently");
+    };
+    fixture::save(sample, fixture::dt(configuration(true)));
+    {
+        const auto len = GetEnvironmentVariableW(L"TMP", nullptr, 0);
+        std::wstring old_temp(len, L'\0');
+        if (len) check(GetEnvironmentVariableW(L"TMP", old_temp.data(), len) == len - 1, "save virtual test TMP");
+        struct Restore { const wchar_t* path; ~Restore() { SetEnvironmentVariableW(L"TMP", path); } } restore{len ? old_temp.c_str() : nullptr};
+        check(SetEnvironmentVariableW(L"TMP", (base / L"no-temp-for-list").c_str()), "set invalid temporary folder");
+        catalog(true, true, true);
+    }
+    const auto find = [&](Archive& run, std::wstring_view wanted) {
+        for (;;) {
+            const auto h = run.header();
+            if (std::wstring_view(h.FileName) == wanted) return unpacked(h);
+            run.skip();
+        }
+    };
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        const auto extract = [&](std::wstring_view name) {
+            const auto size = find(run, name);
+            auto path = (base / name).wstring();
+            check(run.process(PK_EXTRACT, nullptr, path.data()) == 0, "extract virtual CF");
+            auto bytes = load(path);
+            check(bytes.size() == size && bytes.find("shared-config-payload") != bytes.npos, "exact listed size and inherited data");
+            return bytes;
+        };
+        const auto database = extract(L"Config.cf"), saved = extract(L"ConfigSave.cf");
+        check(database.find("old-config-root-data") != database.npos && database.find("added-config-payload") == database.npos,
+              "database configuration excludes saved changes");
+        check(saved.find("new-config-root-data") != saved.npos && saved.find("old-config-root-data") == saved.npos &&
+              saved.find("added-config-payload") != saved.npos, "saved configuration replaces and inserts entries");
+    }
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        const auto size = find(run, L"ConfigSave.cf");
+        virtual_progress = 0;
+        api.progress(run.handle, saved_progress);
+        auto path = staged.wstring();
+        check(run.process(PK_TEST, nullptr, path.data()) == 0 && !fs::exists(staged) && virtual_progress == size,
+              "test virtual CF without writing and count virtual progress");
+    }
+    {
+        fixture::save(staged, {'o','l','d'});
+        Archive run(api, sample, PK_OM_EXTRACT);
+        (void)find(run, L"ConfigSave.cf");
+        virtual_progress = 0;
+        api.progress(run.handle, cancel_saved);
+        auto path = staged.wstring();
+        check(run.process(PK_EXTRACT, nullptr, path.data()) == E_EABORTED && virtual_progress > 0 && load(staged) == "old",
+              "cancel virtual extraction preserves the destination");
+    }
+    fixture::save(sample, fixture::dt(configuration(false, nullptr), '2'));
+    catalog(true, false, false);
+    fixture::save(sample, fixture::dt(configuration(false, nullptr, true)));
+    catalog(true, false, false);
+    fixture::save(sample, fixture::dt(configuration(true, "deleted")));
+    catalog(true, false, true);
+    fixture::save(sample, fixture::dt(configuration(true, "added", false, true)));
+    catalog(false, true, true);
 }
 void cases(const Api& api, const fs::path& base) {
     const auto sample = base / L"выгрузка.other";
@@ -202,6 +328,123 @@ std::string ansi_path(const fs::path& path) {
     result.pop_back();
     return result;
 }
+const std::wstring extension_saved_path = L"Foo.5d4d0c6b-e806-11f1-a2e0-4ccc6afdec91Save.cfe";
+int WINAPI cfe_progress(WCHAR* path, int bytes) {
+    if (!path || std::wstring_view(path) != extension_saved_path || bytes <= 0) return 0;
+    virtual_progress += static_cast<unsigned>(bytes);
+    return 1;
+}
+int WINAPI cancel_cfe(WCHAR* path, int bytes) { (void)cfe_progress(path, bytes); return 0; }
+void virtual_cfe_cases(const Api& api, const fs::path& base) {
+    using namespace fixture;
+    const auto sample = base / L"virtual-cfe.dt", staged = base / L"cfe-output.bin";
+    const std::string id1 = "5d4d0c6b-e806-11f1-a2e0-4ccc6afdec91", id2 = "44293082-d41a-4a24-bc60-d1d7609c6c37";
+    const Bytes active_data{'a','c','t','i','v','e','-','p','a','y','l','o','a','d'}, saved_data{'s','a','v','e','d','-','p','a','y','l','o','a','d'};
+    const auto active = compressed(manifest_text({{cfe_root, active_data}}));
+    const auto saved = compressed(manifest_text({{cfe_root, saved_data}}));
+    auto id3 = ext_guid1, id4 = ext_guid1;
+    id3[0] += 1; id4[0] += 2;
+    std::u16string long_name;
+    for (int i = 0; i < 120; ++i) long_name += u"\U0001f601";
+    const std::wstring long_path = std::wstring(long_name.begin(), long_name.end()) + L".cfe";
+    auto tokens = prefix();
+    cas_folder(tokens, "Config", {{"root", {'x'}}, {"version", cf_version(false)}, {"versions", {'y'}}});
+    cas_folder(tokens, "ConfigCAS", {{hex(sha1(active_data)), active_data}, {hex(sha1(active)), active}});
+    cas_folder(tokens, "ConfigCASSave", {{id1 + "__configinfo", saved}, {id2 + "__configinfo", saved},
+               {id1 + "__" + cfe_root, saved_data}, {id2 + "__" + cfe_root, saved_data}});
+    cas_folder(tokens, "Foo.cfe", {{"raw", {'q'}}});
+    auto broken = tokens;
+    byte_value(broken, 0xfa, "UsersSpr");
+    broken.push_back(0xff);
+    registry_tail(tokens, {{ext_guid1, u"Foo", sha1(active)}, {ext_guid2, u"FooSave", sha1(active)},
+                           {id3, u"Расширение1", sha1(active)}, {id4, long_name, sha1(active)}});
+    save(sample, fixture::dt(tokens));
+    const auto list = [&] {
+        Archive run(api, sample, PK_OM_LIST);
+        std::map<std::wstring, std::uint64_t> names;
+        tHeaderDataExW h{};
+        int status;
+        while ((status = api.read(run.handle, &h)) == 0) {
+            names.emplace(h.FileName, unpacked(h));
+            run.skip();
+        }
+        check(status == E_END_ARCHIVE, "CFE Unicode catalog ends normally");
+        return names;
+    };
+    {
+        const auto n = GetEnvironmentVariableW(L"TMP", nullptr, 0);
+        std::wstring old(n, L'\0');
+        if (n) check(GetEnvironmentVariableW(L"TMP", old.data(), n) == n - 1, "read temp path");
+        struct Restore { const wchar_t* path; ~Restore() { SetEnvironmentVariableW(L"TMP", path); } } restore{n ? old.c_str() : nullptr};
+        check(SetEnvironmentVariableW(L"TMP", (base / L"missing-temp").c_str()), "set unavailable temp path");
+        const auto names = list();
+        check(names.count(L"Config.cf") && names.count(L"ConfigCAS") && names.count(L"ConfigCASSave") && names.count(L"Foo.cfe\\raw"),
+              "CFE keeps original paths and Config.cf");
+        for (const auto& path : {std::wstring(L"Foo.5d4d0c6b-e806-11f1-a2e0-4ccc6afdec91.cfe"),
+                std::wstring(L"FooSave.cfe"), extension_saved_path, std::wstring(L"FooSaveSave.cfe"),
+                std::wstring(L"Расширение1.cfe"), long_path})
+            check(names.count(path) && names.at(path) > 0, "active and saved CFE in root with correct collision priority");
+    }
+    const auto find = [&](Archive& run, std::wstring_view wanted) {
+        for (;;) {
+            const auto h = run.header();
+            if (std::wstring_view(h.FileName) == wanted) return unpacked(h);
+            run.skip();
+        }
+    };
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        const auto size = find(run, extension_saved_path);
+        auto path = staged.wstring();
+        check(run.process(PK_EXTRACT, nullptr, path.data()) == 0, "extract synthesized saved CFE");
+        const auto bytes = load(staged);
+        check(bytes.size() == size && bytes.find("saved-payload") != bytes.npos && bytes.find("active-payload") == bytes.npos,
+              "save export size and selected content");
+    }
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        const auto size = find(run, extension_saved_path);
+        virtual_progress = 0;
+        api.progress(run.handle, cfe_progress);
+        check(run.process(PK_TEST) == 0 && virtual_progress == size, "test synthesized CFE through WCX");
+    }
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        (void)find(run, extension_saved_path);
+        save(staged, {'o','l','d'});
+        virtual_progress = 0;
+        api.progress(run.handle, cancel_cfe);
+        auto path = staged.wstring();
+        check(run.process(PK_EXTRACT, nullptr, path.data()) == E_EABORTED && virtual_progress && load(staged) == "old",
+              "cancelled CFE extraction preserves destination");
+    }
+    const auto legacy = api.module.get<decltype(&ReadHeader)>("ReadHeader");
+    const auto long_ansi = ansi_path(long_path);
+    if (long_ansi.empty() || long_ansi.size() >= sizeof(tHeaderData::FileName)) {
+        {
+            Archive run(api, sample, PK_OM_LIST);
+            (void)find(run, long_path);
+            tHeaderData h{};
+            check(legacy(run.handle, &h) == E_SMALL_BUF && std::wstring_view(run.header().FileName) == long_path,
+                  "narrow retry does not advance a pending Unicode CFE");
+        }
+        {
+            Archive run(api, sample, PK_OM_LIST);
+            bool found_ascii = false;
+            tHeaderData h{};
+            int status;
+            while ((status = legacy(run.handle, &h)) == 0) {
+                found_ascii |= std::string_view(h.FileName) == "FooSave.cfe";
+                run.skip();
+            }
+            check(status == E_END_ARCHIVE && found_ascii, "classic ANSI enumeration skips unrepresentable CFE only");
+        }
+    }
+    save(sample, fixture::dt(broken));
+    const auto raw = list();
+    check(raw.count(L"ConfigCAS") && raw.count(L"ConfigCASSave") && raw.count(L"Config.cf") && !raw.count(L"FooSave.cfe"),
+          "bad optional registry does not hide raw or CF entries");
+}
 int ansi_progress_bytes = 0;
 int WINAPI legacy_progress(char* member, int bytes) {
     if (member && std::string_view(member) == "Files\\item.txt") ansi_progress_bytes += bytes;
@@ -250,19 +493,47 @@ void legacy_cases(const Api& api, const fs::path& base) {
           "ANSI extraction and progress callback");
     check(read(h, &dir) == E_END_ARCHIVE, "ANSI end of catalog");
 }
-void real_count(const Api& api, const fs::path& path, std::size_t expected) {
+void legacy_catalog_size_limit() {
+    constexpr std::uint64_t large = 0x80000000ULL;
+    const std::vector<Item> items{{L"Config.cf", false, 0, large, 0},
+                                  {L"ConfigSave.cf", false, 0, large + 1, 1},
+                                  {L"Files\\raw", false, 0, 1},
+                                  {L"Config\\large-raw", false, 1, large}};
+    check(header_item_index<tHeaderData>(items, 0, false) == 2, "legacy clients skip only unrepresentable virtual CFs");
+    check(header_item_index<tHeaderDataEx>(items, 0, false) == 0 && header_item_index<tHeaderDataExW>(items, 0, false) == 0,
+          "extended clients retain large CF entries on both architectures");
+    check(header_item_index<tHeaderData>(items, 1, true) == 1, "a repeated header call does not skip a pending item");
+    check(header_item_index<tHeaderData>(items, 3, false) == 3, "does not change existing behavior for oversized raw entries");
+    check(header_item_index<tHeaderData>({items[0], items[1]}, 0, false) == 2, "trailing large CFs advance to end of archive");
+}
+void real_count(const Api& api, const fs::path& path, std::size_t expected, bool expect_saved = false) {
     Archive list(api, path, PK_OM_LIST);
-    std::size_t files = 0;
+    std::size_t raw = 0;
+    bool config = false, saved = false;
+    std::map<std::wstring, std::uint64_t> extensions;
     for (;;) {
         tHeaderDataExW out{};
         const auto status = api.read(list.handle, &out);
         if (status == E_END_ARCHIVE) break;
         if (status != 0) throw std::runtime_error("real sample ReadHeaderExW error: " + std::to_string(status));
-        files += (out.FileAttr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        if ((out.FileAttr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            const std::wstring_view name(out.FileName);
+            if (name == L"Config.cf") config = unpacked(out) > 0;
+            else if (name.find(L'\\') == name.npos && name.size() > 4 && name.substr(name.size() - 4) == L".cfe")
+                extensions.emplace(name, unpacked(out));
+            else if (name == L"ConfigSave.cf") saved = unpacked(out) > 0;
+            else ++raw;
+        }
         list.skip();
     }
-    check(files == expected, "real sample WCX file count");
-    std::cout << "WCX catalog verified: " << files << " files\n";
+    check(raw == expected && config && saved == expect_saved, "real sample WCX raw count and virtual CF entries");
+    if (expect_saved) {
+        check(extensions.size() == 4 && extensions.at(L"Расширение1.cfe") > 0 && extensions.at(L"Расширение1Save.cfe") == 7760 &&
+              extensions.at(L"Расширение2.cfe") == 6283 && extensions.at(L"ФормированиеТестовыхДанных.cfe") == 132922,
+              "real sample WCX extension names and reference sizes");
+    } else check(extensions.empty(), "sample without CAS has no extension files");
+    std::cout << "WCX catalog verified: " << raw << " raw records, " << (saved ? 2 : 1) << " virtual CF and "
+              << extensions.size() << " virtual CFE entries\n";
 }
 }
 int wmain(int argc, wchar_t** argv) {
@@ -272,11 +543,14 @@ int wmain(int argc, wchar_t** argv) {
         if (argc >= 4) {
             real_count(api, argv[2], 3042);
             real_count(api, argv[3], 722);
-            if (argc == 5) real_count(api, argv[4], 78955);
+            if (argc == 5) real_count(api, argv[4], 78987, true);
         } else {
             fixture::TempDir root;
             cases(api, root.path);
+            virtual_cf_cases(api, root.path);
+            virtual_cfe_cases(api, root.path);
             legacy_cases(api, root.path);
+            legacy_catalog_size_limit();
         }
         return 0;
     } catch (const std::exception& err) { std::cerr << err.what() << '\n'; return 1; }

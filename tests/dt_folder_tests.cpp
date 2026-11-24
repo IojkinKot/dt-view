@@ -11,6 +11,38 @@ void reject(const std::filesystem::path& p, const fixture::Bytes& data, dt::Faul
     catch (const dt::Error& err) { check(err.fault == want, test); return; }
     throw std::runtime_error(test);
 }
+void captures_configuration_version_and_attributes(const std::filesystem::path& p) {
+    auto tokens = fixture::prefix();
+    const auto version = fixture::cf_version(true);
+    fixture::folder_start(tokens, "Config");
+    fixture::record_start(tokens, true, "version", static_cast<unsigned>(version.size()), true, 11, 23, 9);
+    tokens.insert(tokens.end(), {0x9a, static_cast<std::uint8_t>(version.size())});
+    tokens.insert(tokens.end(), version.begin(), version.end());
+    tokens.push_back(0x20);
+    fixture::record_start(tokens, false, "ordinary", 1, false, 13, 29);
+    fixture::byte_value(tokens, 0x9a, "y");
+    fixture::folder_end(tokens);
+    fixture::folder_start(tokens, "ConfigSave");
+    fixture::record_start(tokens, true, "version", 4097);
+    tokens.push_back(0x9b);
+    fixture::le(tokens, 4097, 2);
+    tokens.insert(tokens.end(), 4097, 'x');
+    fixture::folder_end(tokens);
+    fixture::users(tokens);
+    fixture::save(p, fixture::dt(tokens));
+    dt::Reader r(p);
+    fixture::Bytes spool;
+    const auto files = dt::scan_folders(r, [&](const auto* data, auto n){ spool.insert(spool.end(), data, data+n); });
+    check(files.size() == 3 && files[0].created == 11 && files[0].modified == 23 && files[0].cf_flags == 9,
+          "preserves timestamps and flags for CF descriptions");
+    check(files[1].created == 13 && files[1].modified == 29 && files[1].cf_flags == 0, "missing flags default to zero");
+    check(files[0].cf_version == version && files[1].cf_version.empty() && files[2].cf_version.empty(),
+          "captures only bounded version records");
+    auto expected = version;
+    expected.push_back('y');
+    expected.insert(expected.end(), 4097, 'x');
+    check(spool == expected && files[2].offset == version.size() + 1, "capture does not change spool bytes or offsets");
+}
 void folder_cases(const std::filesystem::path& p) {
     fixture::save(p, fixture::dt(fixture::folders()));
     {
@@ -80,7 +112,7 @@ int wmain(int argc, wchar_t** argv) {
     try {
         check(argc == 1 || argc == 3 || argc == 4, "expected zero, two, or three sample paths");
         if (argc >= 3) {
-            const std::size_t expected[] = {3042, 722, 78955};
+            const std::size_t expected[] = {3042, 722, 78987};
             for (int i = 1; i < argc; ++i) {
                 dt::Reader reader(argv[i]);
                 std::uint64_t emitted = 0;
@@ -92,7 +124,9 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         fixture::TempDir dir;
-        folder_cases(dir.path / "synthetic.dt");
+        const auto synthetic = dir.path / "synthetic.dt";
+        captures_configuration_version_and_attributes(synthetic);
+        folder_cases(synthetic);
         return 0;
     } catch (const std::exception& err) { std::cerr << err.what() << '\n'; return 1; }
 }

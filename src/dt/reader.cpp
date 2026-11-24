@@ -67,7 +67,23 @@ struct Reader::Impl {
     void require_bytes() {
         if (!ready()) throw Error(Fault::corrupt, "truncated DT value");
     }
-    std::uint8_t byte() { require_bytes(); return out[pos++]; }
+    void check_budget(std::uint64_t bytes) const {
+        if (budget && bytes > *budget) throw Error(Fault::limit, "DT inflated-byte budget exceeded");
+    }
+    void consume_budget(std::uint64_t bytes) {
+        check_budget(bytes);
+        if (budget) *budget -= bytes;
+    }
+    std::uint8_t byte() { consume_budget(1); require_bytes(); return out[pos++]; }
+    void skip(std::uint64_t bytes) {
+        consume_budget(bytes);
+        while (bytes != 0) {
+            require_bytes();
+            const auto n = static_cast<std::size_t>((std::min)(bytes, static_cast<std::uint64_t>(count - pos)));
+            pos += n;
+            bytes -= n;
+        }
+    }
     std::uint64_t number(unsigned bytes) {
         std::uint64_t result = 0;
         for (unsigned i = 0; i < bytes; ++i) result |= static_cast<std::uint64_t>(byte()) << (i * 8);
@@ -86,7 +102,7 @@ struct Reader::Impl {
     std::array<std::uint8_t, chunk> in, out;
     std::size_t pos = 0, count = 0;
     bool ended = false, inflate_failed = false;
-    std::optional<std::uint64_t> pending;
+    std::optional<std::uint64_t> pending, budget;
     std::function<void()> checkpoint;
 };
 
@@ -102,8 +118,11 @@ char Reader::version() const noexcept { return impl_->version; }
 void Reader::set_checkpoint(std::function<void()> checkpoint) noexcept {
     impl_->checkpoint = std::move(checkpoint);
 }
+void Reader::set_byte_budget(std::optional<std::uint64_t> bytes) noexcept {
+    impl_->budget = bytes;
+}
 
-std::optional<Token> Reader::next() {
+std::optional<Token> Reader::next(bool materialize_text) {
     auto& src = *impl_;
     if (src.pending) throw Error(Fault::corrupt, "previous blob has not been consumed");
     if (!src.ready()) return {};
@@ -123,7 +142,12 @@ std::optional<Token> Reader::next() {
         token.value = guid;
     } else if (op >= 23 && op <= 25) {
         const auto length = src.length(op - 23);
+        if (!materialize_text) {
+            src.skip(length * 2);  // The length field is at most INT64_MAX.
+            return token;
+        }
         if (length > max_string) throw Error(Fault::limit, "DT string limit exceeded");
+        src.check_budget(length * 2);
         std::u16string text;
         text.reserve(static_cast<std::size_t>(length));
         for (std::uint64_t i = 0; i < length; ++i) text.push_back(static_cast<char16_t>(src.number(2)));
@@ -140,6 +164,7 @@ std::optional<Token> Reader::next() {
 void Reader::read_blob(std::uint64_t length, const Sink& sink) {
     auto& src = *impl_;
     if (!src.pending || *src.pending != length) throw Error(Fault::corrupt, "invalid requested blob length");
+    src.consume_budget(length);
     while (*src.pending) {
         src.require_bytes();
         const auto n = static_cast<std::size_t>((std::min)(*src.pending, static_cast<std::uint64_t>(src.count - src.pos)));

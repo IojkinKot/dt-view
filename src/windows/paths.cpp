@@ -106,6 +106,12 @@ std::vector<std::wstring> member_paths(const std::vector<dt::Entry>& entries) {
     return result;
 }
 
+bool valid_member_component(std::wstring_view name) {
+    try { component(name); }
+    catch (const Error&) { return false; }
+    return true;
+}
+
 std::filesystem::path destination(const wchar_t* dir, const wchar_t* name) {
     if (!name || !*name) invalid("missing destination file name");
     if (!dir) {
