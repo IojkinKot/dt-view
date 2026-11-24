@@ -1,0 +1,16 @@
+EXPORTS
+    OpenArchiveW
+    ReadHeaderExW
+    ProcessFileW
+    CloseArchive
+    SetChangeVolProcW
+    SetProcessDataProcW
+    GetPackerCaps
+    CanYouHandleThisFileW
+    OpenArchive
+    ReadHeader
+    ReadHeaderEx
+    ProcessFile
+    SetChangeVolProc
+    SetProcessDataProc
+    CanYouHandleThisFile

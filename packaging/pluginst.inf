@@ -1,0 +1,6 @@
+[plugininstall]
+description=1C DT Folder reader for Total Commander
+type=wcx
+file=dtview.wcx
+defaultdir=dtview
+defaultextension=dt

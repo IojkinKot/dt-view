@@ -1,0 +1,15 @@
+{
+  "version": 5,
+  "configurePresets": [
+    {"name":"x64", "generator":"Visual Studio 17 2022", "architecture":"x64", "binaryDir":"${sourceDir}/build/x64"},
+    {"name":"x86", "generator":"Visual Studio 17 2022", "architecture":"Win32", "binaryDir":"${sourceDir}/build/x86"}
+  ],
+  "buildPresets": [
+    {"name":"x64", "configurePreset":"x64", "configuration":"Release"},
+    {"name":"x86", "configurePreset":"x86", "configuration":"Release"}
+  ],
+  "testPresets": [
+    {"name":"x64", "configurePreset":"x64", "configuration":"Release", "execution":{"noTestsAction":"error"}},
+    {"name":"x86", "configurePreset":"x86", "configuration":"Release", "execution":{"noTestsAction":"error"}}
+  ]
+}

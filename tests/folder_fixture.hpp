@@ -1,0 +1,56 @@
+#pragma once
+#include "dt_fixture.hpp"
+
+namespace fixture {
+inline void byte_value(Bytes& out, std::uint8_t tag, std::string_view value) {
+    check(value.size() <= 255, "short byte value fixture");
+    out.push_back(tag);
+    out.push_back(static_cast<std::uint8_t>(value.size()));
+    for (char c : value) out.push_back(static_cast<std::uint8_t>(c));
+}
+inline Bytes prefix(bool custom = false) {
+    Bytes out;
+    byte_value(out, 0x5a, "CompatibilityMode");
+    out.push_back(0x83);
+    if (custom) {
+        byte_value(out, 0xfa, "CustomFlag");
+        byte_value(out, 0x9a, "test-flag");
+        out.push_back(0x82);
+    }
+    return out;
+}
+inline void folder_start(Bytes& out, std::string_view group) {
+    byte_value(out, 0xfa, "Folder");
+    byte_value(out, 0x9a, group);
+    out.push_back(0xc1);
+}
+inline void record_start(Bytes& out, bool first, std::string_view name, unsigned declared, bool with_attributes = true) {
+    out.push_back(first ? 0xc2 : 0xe2);
+    byte_value(out, 0x9a, name);
+    out.insert(out.end(), {0x82, 0x81, 0x82, 0x81});
+    if (with_attributes) out.insert(out.end(), {0x82, 0x81});
+    out.insert(out.end(), {0x82, 0x8f});
+    le(out, declared, 4);
+    out.insert(out.end(), {0x82, 0xc1});
+}
+inline void folder_end(Bytes& out) { out.insert(out.end(), {0x20, 0x20, 0x20}); }
+inline void users(Bytes& out) { byte_value(out, 0xfa, "Users"); }
+inline Bytes folders(unsigned declared = 10, bool with_boundary = true) {
+    auto out = prefix(true);
+    folder_start(out, "Config");
+    record_start(out, true, u8"А.bin", declared);
+    byte_value(out, 0x9a, "Datab");
+    byte_value(out, 0x9a, std::string_view("ase\0", 4));
+    out.insert(out.end(), {0x8b, 0xff});
+    folder_end(out);
+    folder_start(out, "ConfigSave");
+    out.push_back(0x20);
+    folder_start(out, "Files");
+    record_start(out, true, "B.bin", 0, false);
+    folder_end(out);
+    if (with_boundary) users(out);
+    return out;
+}
+inline constexpr char expected_payload[] = "Database\0\xff";
+inline constexpr std::size_t expected_payload_size = 10;
+}
