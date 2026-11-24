@@ -267,11 +267,12 @@ void real_count(const Api& api, const fs::path& path, std::size_t expected) {
 }
 int wmain(int argc, wchar_t** argv) {
     try {
-        check(argc == 2 || argc == 4, "WCX DLL path required");
+        check(argc == 2 || argc == 4 || argc == 5, "WCX DLL path and optionally two or three sample paths required");
         const Api api(argv[1]);
-        if (argc == 4) {
+        if (argc >= 4) {
             real_count(api, argv[2], 3042);
             real_count(api, argv[3], 722);
+            if (argc == 5) real_count(api, argv[4], 78955);
         } else {
             fixture::TempDir root;
             cases(api, root.path);

@@ -45,6 +45,18 @@ void folder_cases(const std::filesystem::path& p) {
         check(found.size() == 2 && found[0].name == u"sub/item.bin" && found[1].name == u"root.bin",
               "reads subsequent records and preserves slash within raw name");
     }
+    {
+        auto tokens = fixture::folders(10, false);
+        fixture::byte_value(tokens, 0xfa, "UsersSpr");
+        fixture::save(p, fixture::dt(tokens));
+        dt::Reader r(p);
+        check(dt::scan_folders(r, {}).size() == 2, "lists files when UsersSpr follows Folder");
+    }
+    {
+        auto tokens = fixture::folders(10, false);
+        fixture::byte_value(tokens, 0xfa, "UnknownSection");
+        reject(p, tokens, dt::Fault::unsupported, "reject_unknown_section_after_folder");
+    }
     reject(p, fixture::folders(11), dt::Fault::corrupt, "reject_size_mismatch");
     reject(p, fixture::folders(), dt::Fault::unsupported, "reject_unseen_version", '1');
     reject(p, fixture::folders(10, false), dt::Fault::corrupt, "reject_incomplete_folder_boundary");
@@ -66,8 +78,9 @@ void folder_cases(const std::filesystem::path& p) {
 }
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc == 3) {
-            const std::size_t expected[] = {3042, 722};
+        check(argc == 1 || argc == 3 || argc == 4, "expected zero, two, or three sample paths");
+        if (argc >= 3) {
+            const std::size_t expected[] = {3042, 722, 78955};
             for (int i = 1; i < argc; ++i) {
                 dt::Reader reader(argv[i]);
                 std::uint64_t emitted = 0;

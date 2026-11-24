@@ -144,7 +144,8 @@ std::vector<Entry> scan_folders(Reader& reader, const Sink& sink) {
         }
         section = short_bytes(reader, take(reader), 0xfa);
     }
-    if (section != "Users") throw Error(Fault::unsupported, "unsupported section after Folder");
+    if (section != "Users" && section != "UsersSpr")
+        throw Error(Fault::unsupported, "unsupported section after Folder");
     return files;
 }
 }
