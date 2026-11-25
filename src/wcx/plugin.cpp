@@ -1,5 +1,6 @@
 #include "wcx/catalog.hpp"
 #include "dt/extension_registry.hpp"
+#include "dt/users.hpp"
 #include "windows/storage.hpp"
 #include "wcx/settings.hpp"
 #include <algorithm>
@@ -180,6 +181,17 @@ struct Context {
                 if (auto plan = dt::plan_cf(files, *selected)) add_plan(std::move(name), std::move(*plan));
             }
         }
+        std::vector<dt::UserRow> users;
+        try { users = dt::read_users(reader, boundary, [this] { check_scan_cancel(); }); }
+        catch (const dt::Error&) { /* Malformed Users: no CSV; the tail after it is also hidden. */ }
+        if (!users.empty()) {
+            std::wstring name = boundary == dt::FolderBoundary::users_spr ? L"UsersSpr.csv" : L"Users.csv";
+            if (roots.count(name) == 0) {
+                auto csv = dt::users_csv(users);
+                roots.insert(name);
+                catalog.push_back({std::move(name), false, 0, static_cast<std::uint64_t>(csv.size()), std::nullopt, false, std::move(csv)});
+            }
+        }
         std::vector<dt::ExtensionRow> extensions;
         if (std::any_of(files.begin(), files.end(), [](const auto& e) { return e.group == u"ConfigCAS"; })) {
             try { extensions = dt::read_extension_registry(reader, boundary, [this] { check_scan_cancel(); }); }
@@ -315,6 +327,8 @@ int process(Context& ctx, int op, const WCHAR* dir, const WCHAR* name) {
             dt::write_cf(ctx.virtual_plans[*item.plan_index], [&](auto offset, auto length, const dt::Sink& copy) {
                 ctx.spool->copy(offset, length, copy);
             }, sink);
+        } else if (!item.in_memory.empty()) {
+            sink(reinterpret_cast<const std::uint8_t*>(item.in_memory.data()), item.in_memory.size());
         } else {
             ctx.spool->copy(item.offset, item.size, sink);
         }

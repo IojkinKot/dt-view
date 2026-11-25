@@ -14,6 +14,7 @@ struct Item {
     std::uint64_t offset = 0, size = 0;
     std::optional<std::size_t> plan_index{};
     bool is_cfe = false;
+    std::string in_memory{};  // Non-empty for virtual items served from memory (e.g. Users.csv).
 };
 inline bool fits_classic_header(const Item& item) noexcept {
     return item.size <= static_cast<std::uint64_t>((std::numeric_limits<int>::max)());

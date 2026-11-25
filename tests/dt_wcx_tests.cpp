@@ -1,4 +1,5 @@
 #include "registry_fixture.hpp"
+#include "dt/users.hpp"
 #include "wcx/catalog.hpp"
 #include "wcx/sdk.hpp"
 #include <cstring>
@@ -445,6 +446,78 @@ void virtual_cfe_cases(const Api& api, const fs::path& base) {
     check(raw.count(L"ConfigCAS") && raw.count(L"ConfigCASSave") && raw.count(L"Config.cf") && !raw.count(L"FooSave.cfe"),
           "bad optional registry does not hide raw or CF entries");
 }
+void virtual_users_cases(const Api& api, const std::filesystem::path& base) {
+    using namespace fixture;
+    const auto sample = base / L"virtual-users.dt";
+    const auto staged = base / L"users-output.csv";
+    const std::vector<dt::UserRow> rows{
+        {u"5D4D0C6B-E806-11F1-A2E0-4CCC6AFDEC91", u"Администратор", u""},
+        {u"44293082-D41A-4A24-BC60-D1D7609C6C37", u"ОтправкаСерверныхОповещений", u"Заметка"}
+    };
+    const auto expected = dt::users_csv(rows);
+
+    const auto list = [&] {
+        Archive run(api, sample, PK_OM_LIST);
+        std::map<std::wstring, std::pair<std::uint64_t, bool>> names;  // size, is_directory
+        tHeaderDataExW h{};
+        int status;
+        while ((status = api.read(run.handle, &h)) == 0) {
+            names.emplace(h.FileName, std::make_pair(unpacked(h), (h.FileAttr & FILE_ATTRIBUTE_DIRECTORY) != 0));
+            run.skip();
+        }
+        check(status == E_END_ARCHIVE, "Users CSV catalog ends normally");
+        return names;
+    };
+    const auto find = [&](Archive& run, std::wstring_view wanted) {
+        for (;;) {
+            const auto h = run.header();
+            if (std::wstring_view(h.FileName) == wanted) return unpacked(h);
+            run.skip();
+        }
+    };
+    const auto build = [&](const std::vector<std::tuple<Guid, std::u16string, std::u16string>>& users) {
+        auto tokens = prefix();
+        cas_folder(tokens, "Config", {{"root", {'x'}}});
+        users_section(tokens, "Users", users);
+        save(sample, fixture::dt(tokens));
+    };
+
+    build({{ext_guid1, u"Администратор", u""}, {ext_guid2, u"ОтправкаСерверныхОповещений", u"Заметка"}});
+    {
+        const auto names = list();
+        check(names.count(L"Users.csv") && !names.at(L"Users.csv").second && names.at(L"Users.csv").first == expected.size(),
+              "Users.csv appears as a file with the exact CSV size");
+    }
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        check(find(run, L"Users.csv") == expected.size(), "Users.csv extract size");
+        auto path = staged.wstring();
+        check(run.process(PK_EXTRACT, nullptr, path.data()) == 0, "extract Users.csv");
+        check(load(staged) == expected, "Users.csv bytes match users_csv exactly");
+    }
+    build({});
+    check(!list().count(L"Users.csv"), "empty Users section yields no CSV");
+    {
+        auto tokens = prefix();
+        cas_folder(tokens, "Config", {{"root", {'x'}}, {"version", cf_version(true)}, {"versions", {'y'}}});
+        byte_value(tokens, 0xfa, "Users"); tokens.push_back(0xff);
+        save(sample, fixture::dt(tokens));
+        const auto names = list();
+        check(names.count(L"Config") && names.at(L"Config").second && names.count(L"Config.cf") &&
+              !names.at(L"Config.cf").second, "broken Users keeps raw Config and Config.cf");
+        check(!names.count(L"Users.csv"), "broken Users yields no CSV");
+    }
+    {
+        auto tokens = prefix();
+        folder_start(tokens, "Users.csv");
+        record_start(tokens, true, "x", 1); byte_value(tokens, 0x9a, "x"); folder_end(tokens);
+        users_section(tokens, "Users", {{ext_guid1, u"admin", u""}});
+        save(sample, fixture::dt(tokens));
+        const auto names = list();
+        check(names.count(L"Users.csv") && names.at(L"Users.csv").second && names.count(L"Users.csv\\x"),
+              "raw Users.csv group is a directory that wins over the virtual file");
+    }
+}
 int ansi_progress_bytes = 0;
 int WINAPI legacy_progress(char* member, int bytes) {
     if (member && std::string_view(member) == "Files\\item.txt") ansi_progress_bytes += bytes;
@@ -506,10 +579,10 @@ void legacy_catalog_size_limit() {
     check(header_item_index<tHeaderData>(items, 3, false) == 3, "does not change existing behavior for oversized raw entries");
     check(header_item_index<tHeaderData>({items[0], items[1]}, 0, false) == 2, "trailing large CFs advance to end of archive");
 }
-void real_count(const Api& api, const fs::path& path, std::size_t expected, bool expect_saved = false) {
+void real_count(const Api& api, const fs::path& path, std::size_t expected, bool expect_saved = false, bool expect_users = false) {
     Archive list(api, path, PK_OM_LIST);
     std::size_t raw = 0;
-    bool config = false, saved = false;
+    bool config = false, saved = false, users = false;
     std::map<std::wstring, std::uint64_t> extensions;
     for (;;) {
         tHeaderDataExW out{};
@@ -522,11 +595,13 @@ void real_count(const Api& api, const fs::path& path, std::size_t expected, bool
             else if (name.find(L'\\') == name.npos && name.size() > 4 && name.substr(name.size() - 4) == L".cfe")
                 extensions.emplace(name, unpacked(out));
             else if (name == L"ConfigSave.cf") saved = unpacked(out) > 0;
+            else if (name == L"Users.csv" || name == L"UsersSpr.csv") users = unpacked(out) > 0;
             else ++raw;
         }
         list.skip();
     }
-    check(raw == expected && config && saved == expect_saved, "real sample WCX raw count and virtual CF entries");
+    check(raw == expected && config && saved == expect_saved && users == expect_users,
+          "real sample WCX raw count and virtual CF/CSV entries");
     if (expect_saved) {
         check(extensions.size() == 4 && extensions.at(L"Расширение1.cfe") > 0 && extensions.at(L"Расширение1Save.cfe") == 7760 &&
               extensions.at(L"Расширение2.cfe") == 6283 && extensions.at(L"ФормированиеТестовыхДанных.cfe") == 132922,
@@ -616,9 +691,9 @@ int wmain(int argc, wchar_t** argv) {
         check(argc == 2 || argc == 4 || argc == 5, "WCX DLL path and optionally two or three sample paths required");
         const Api api(argv[1]);
         if (argc >= 4) {
-            real_count(api, argv[2], 3042);
+            real_count(api, argv[2], 3042, false, true);
             real_count(api, argv[3], 722);
-            if (argc == 5) real_count(api, argv[4], 78987, true);
+            if (argc == 5) real_count(api, argv[4], 78987, true, true);
         } else {
             fixture::TempDir root;
             const auto sandbox_dll = root.path / fs::path(argv[1]).filename();
@@ -629,6 +704,7 @@ int wmain(int argc, wchar_t** argv) {
             cases(sandbox, root.path);
             virtual_cf_cases(sandbox, root.path);
             virtual_cfe_cases(sandbox, root.path);
+            virtual_users_cases(sandbox, root.path);
             legacy_cases(sandbox, root.path);
             legacy_catalog_size_limit();
             config_folders_toggle_cases(sandbox, root.path, root.path);
