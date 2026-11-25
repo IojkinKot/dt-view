@@ -621,15 +621,17 @@ int wmain(int argc, wchar_t** argv) {
             if (argc == 5) real_count(api, argv[4], 78987, true);
         } else {
             fixture::TempDir root;
-            const fs::path dll_dir = fs::path(argv[1]).parent_path();
+            const auto sandbox_dll = root.path / fs::path(argv[1]).filename();
             std::error_code ec;
-            std::filesystem::remove(dll_dir / L"dtview.ini", ec);  // discard a stale ini from a crashed run
-            cases(api, root.path);
-            virtual_cf_cases(api, root.path);
-            virtual_cfe_cases(api, root.path);
-            legacy_cases(api, root.path);
+            std::filesystem::copy_file(argv[1], sandbox_dll, ec);
+            check(!ec, "copy WCX DLL into test sandbox");
+            const Api sandbox(sandbox_dll.c_str());
+            cases(sandbox, root.path);
+            virtual_cf_cases(sandbox, root.path);
+            virtual_cfe_cases(sandbox, root.path);
+            legacy_cases(sandbox, root.path);
             legacy_catalog_size_limit();
-            config_folders_toggle_cases(api, root.path, dll_dir);
+            config_folders_toggle_cases(sandbox, root.path, root.path);
         }
         return 0;
     } catch (const std::exception& err) { std::cerr << err.what() << '\n'; return 1; }

@@ -11,10 +11,16 @@ std::wstring module_directory() {
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(&anchor), &module) || !module)
         return {};
-    wchar_t path[MAX_PATH];
-    const auto length = GetModuleFileNameW(module, path, MAX_PATH);
-    if (!length || length >= MAX_PATH) return {};
-    if (auto* slash = std::wcsrchr(path, L'\\')) *slash = L'\0';
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        const auto length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+        if (!length) return {};
+        if (length < path.size()) { path.resize(length); break; }
+        path.resize(path.size() * 2);
+    }
+    const auto slash = path.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return {};
+    path.resize(slash);
     return path;
 }
 }
