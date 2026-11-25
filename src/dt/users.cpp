@@ -8,6 +8,7 @@
 namespace dt {
 namespace {
 constexpr std::uint64_t byte_budget = 512ULL * 1024 * 1024;
+constexpr std::uint64_t max_string_bytes = 1ULL << 20;
 constexpr std::size_t max_rows = 100000, max_depth = 96;
 
 unsigned tag(const Token& token) noexcept { return token.flags | token.opcode; }
@@ -57,6 +58,7 @@ std::u16string string_column(Reader& reader) {
     if (const auto* text = std::get_if<std::u16string>(&value.value)) return *text;
     if (tag(value) == 0x81) return {};
     if (const auto* blob = std::get_if<BlobLength>(&value.value)) {
+        if (blob->bytes > max_string_bytes) limit("Users string byte field too large");
         std::string bytes;
         bytes.reserve(static_cast<std::size_t>(blob->bytes));
         reader.read_blob(blob->bytes, [&](const auto* p, auto n) {

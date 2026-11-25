@@ -128,6 +128,20 @@ void reads_byte_string_names(const std::filesystem::path& file) {
     check(rows.size() == 1 && rows[0].name == u"admin" && rows[0].descr == u"EDIEvents",
           "byte-string Name/Descr are decoded as UTF-8");
 }
+
+void rejects_huge_name_blob(const std::filesystem::path& file) {
+    Bytes tail;
+    byte_value(tail, 0xfa, "Users");
+    tail.push_back(0xc1);
+    tail.push_back(0xc2);
+    tail.push_back(0x95);
+    tail.insert(tail.end(), ext_guid1.begin(), ext_guid1.end());
+    tail.push_back(0x82); tail.push_back(0x9c); le(tail, 0x4000000000000000ULL, 8);  // huge Name byte string
+    bool failed = false;
+    try { (void)read_users_section(file, tail); }
+    catch (const dt::Error& err) { failed = err.fault == dt::Fault::limit; }
+    check(failed, "huge byte-string Name reports a limit instead of allocating");
+}
 }
 
 int wmain() {
@@ -141,6 +155,7 @@ int wmain() {
         rejects_malformed_section(path);
         reads_wide_spr_rows(path);
         reads_byte_string_names(path);
+        rejects_huge_name_blob(path);
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
