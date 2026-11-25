@@ -1,4 +1,5 @@
 #include "dt/extension_registry.hpp"
+#include "dt/users.hpp"
 #include "registry_fixture.hpp"
 #include <iostream>
 
@@ -16,6 +17,7 @@ std::vector<dt::ExtensionRow> read(const std::filesystem::path& file, const Byte
     Bytes seen;
     const auto entries = dt::scan_folders(reader, [&](const auto* p, auto n) { seen.insert(seen.end(), p, p + n); }, {}, &boundary);
     check(entries.size() == 1 && seen == Bytes{'R','a','w'}, "Folder output stops before registry and users");
+    (void)dt::read_users(reader, boundary, checkpoint);  // consume the UsersSpr section first
     auto rows = dt::read_extension_registry(reader, boundary, checkpoint);
     check(seen == Bytes{'R','a','w'}, "optional registry does not modify the raw spool");
     return rows;
@@ -68,14 +70,6 @@ void rejects_broken_registry_without_spooling_tail(const std::filesystem::path& 
     sha1[-1] = 19;
     reject(dt::Fault::corrupt);
     tail.clear();
-    byte_value(tail, 0xfa, "UsersSpr");
-    tail.insert(tail.end(), {0xc1,0x9c}); le(tail, 1024ULL * 1024 * 1024, 8);
-    reject(dt::Fault::limit);
-    tail.clear();
-    byte_value(tail, 0xfa, "UsersSpr");
-    tail.insert(tail.end(), 150, 0xc1);
-    reject(dt::Fault::limit);
-    tail.clear();
     registry_tail(tail, {});
     struct Cancel {};
     bool cancelled = false;
@@ -90,6 +84,7 @@ int wmain(int argc, wchar_t** argv) {
             dt::Reader reader(argv[1]);
             dt::FolderBoundary boundary{};
             (void)dt::scan_folders(reader, {}, {}, &boundary);
+            (void)dt::read_users(reader, boundary);  // consume UsersSpr before the registry
             const auto rows = dt::read_extension_registry(reader, boundary);
             std::vector<std::u16string> names;
             for (const auto& row : rows) names.push_back(row.name);

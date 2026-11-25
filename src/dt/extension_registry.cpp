@@ -300,8 +300,14 @@ std::vector<ExtensionRow> read_extension_registry(Reader& reader, FolderBoundary
     reader.set_byte_budget(byte_budget);
     struct Reset { Reader& reader; ~Reset() { reader.set_byte_budget({}); } } reset{reader};
     Cursor in(reader, checkpoint);
-    for (const std::string_view section : {"PasswordPolicies", "CompromisedPasswords", "DataBase"}) {
-        if (in.label(in.close_scope(), 0xfa) != section) throw Error(Fault::unsupported, "unsupported prelude before DataBase");
+    // read_users has already consumed the Users/UsersSpr section, so the reader
+    // is positioned at the PasswordPolicies FA header. Read each section name,
+    // then skip its body via close_scope, which hands back the next section's
+    // header token (whose blob is still pending) for the following iteration.
+    auto section = in.take();
+    for (const std::string_view name : {"PasswordPolicies", "CompromisedPasswords", "DataBase"}) {
+        if (in.label(section, 0xfa) != name) throw Error(Fault::unsupported, "unsupported prelude before DataBase");
+        if (name != "DataBase") section = in.close_scope();
     }
     return registry_partition(in, read_schema(in));
 }

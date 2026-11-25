@@ -79,9 +79,7 @@ inline void registry_columns(Bytes& out, bool registry) {
 inline void registry_tail(Bytes& out, const std::vector<RegistryEntry>& rows, bool has_registry = true,
                           bool long_unrelated_text = false, bool omit_registry_partition = false) {
     byte_value(out, 0xfa, "UsersSpr");
-    out.push_back(0xc1);
-    byte_value(out, 0x9a, std::string_view("\xfa\x08" "DataBase", 10));
-    out.push_back(0x20);
+    out.insert(out.end(), {0xc1, 0x20});  // Empty UsersSpr, consumed by read_users.
     byte_value(out, 0xfa, "PasswordPolicies"); out.insert(out.end(), {0xc1,0x20});
     byte_value(out, 0xfa, "CompromisedPasswords"); out.insert(out.end(), {0xc1,0x20});
     byte_value(out, 0xfa, "DataBase"); out.insert(out.end(), {0xc0,0x41,static_cast<std::uint8_t>(has_registry ? 0xc5 : 0xc4)});
