@@ -1,6 +1,7 @@
 #include "wcx/catalog.hpp"
 #include "dt/extension_registry.hpp"
 #include "windows/storage.hpp"
+#include "wcx/settings.hpp"
 #include <algorithm>
 #include <iterator>
 #include <memory>
@@ -150,11 +151,13 @@ struct Context {
         }, &boundary);
         check_scan_cancel();
         auto names = dtwin::member_paths(files);
+        const bool show_config = show_config_folders();
         std::vector<Item> catalog;
         std::set<std::wstring> directories;
         catalog.reserve(files.size());
         for (std::size_t i = 0; i < files.size(); ++i) {
             if (i && i % 256 == 0) check_scan_cancel();
+            if (!show_config && is_config_group(files[i].group)) continue;
             auto& path = names[i];
             for (auto slash = path.find(L'\\'); slash != std::wstring::npos; slash = path.find(L'\\', slash + 1)) {
                 auto parent = path.substr(0, slash);

@@ -536,6 +536,81 @@ void real_count(const Api& api, const fs::path& path, std::size_t expected, bool
               << extensions.size() << " virtual CFE entries\n";
 }
 }
+fixture::Bytes toggle_folders() {
+    auto out = fixture::prefix();
+    const auto file = [&](std::string_view group, std::string_view name) {
+        fixture::folder_start(out, group);
+        fixture::record_start(out, true, name, 3);
+        fixture::byte_value(out, 0x9a, "xyz");
+        fixture::folder_end(out);
+    };
+    file("Config", "a"); file("ConfigSave", "b"); file("ConfigCAS", "c");
+    file("ConfigCASSave", "d"); file("Files", "e");
+    fixture::users(out);
+    return fixture::dt(out);
+}
+
+struct Ini {
+    std::filesystem::path path;
+    Ini(const std::filesystem::path& dir, std::string_view content) : path(dir / L"dtview.ini") {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+        check(bool(f), "write toggle dtview.ini");
+    }
+    ~Ini() { std::error_code ec; std::filesystem::remove(path, ec); }
+    Ini(const Ini&) = delete;
+};
+
+std::map<std::wstring, bool> catalog_names(const Api& api, const std::filesystem::path& sample) {
+    Archive run(api, sample, PK_OM_LIST);
+    std::map<std::wstring, bool> names;
+    tHeaderDataExW h{};
+    int status;
+    while ((status = api.read(run.handle, &h)) == 0) {
+        names.emplace(h.FileName, (h.FileAttr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        run.skip();
+    }
+    check(status == E_END_ARCHIVE, "toggle catalog ends normally");
+    return names;
+}
+
+void config_folders_toggle_cases(const Api& api, const std::filesystem::path& base,
+                                 const std::filesystem::path& dll_dir) {
+    const auto sample = base / L"toggle.dt";
+    fixture::save(sample, toggle_folders());
+
+    {
+        Ini ini(dll_dir, "[General]\r\nShowConfigFolders=0\r\n");
+        const auto names = catalog_names(api, sample);
+        check(names.count(L"Config") == 0 && names.count(L"ConfigSave") == 0 &&
+              names.count(L"ConfigCAS") == 0 && names.count(L"ConfigCASSave") == 0,
+              "service folders hidden");
+        check(names.count(L"Files\\e") && !names.at(L"Files\\e"), "ordinary group and file stay visible");
+    }
+    {
+        Ini ini(dll_dir, "[General]\r\nShowConfigFolders=1\r\n");
+        const auto names = catalog_names(api, sample);
+        check(names.count(L"Config") && names.at(L"Config") && names.count(L"Files") && names.at(L"Files"),
+              "service folders shown when enabled");
+    }
+    {
+        Ini ini(dll_dir, "[General]\r\nShowConfigFolders=abc\r\n");
+        const auto names = catalog_names(api, sample);
+        check(names.count(L"Config") && names.at(L"Config"), "non-numeric value shows folders");
+    }
+    {
+        fixture::save(sample, fixture::dt(configuration(true)));
+        Ini ini(dll_dir, "[General]\r\nShowConfigFolders=0\r\n");
+        const auto names = catalog_names(api, sample);
+        check(names.count(L"Config") == 0 && names.count(L"ConfigSave") == 0 &&
+              !names.count(L"Config\\root") && !names.count(L"ConfigSave\\root"),
+              "raw config members hidden");
+        check(names.count(L"Config.cf") && !names.at(L"Config.cf") &&
+              names.count(L"ConfigSave.cf") && !names.at(L"ConfigSave.cf"),
+              "virtual CFs remain when raw folders are hidden");
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
     try {
         check(argc == 2 || argc == 4 || argc == 5, "WCX DLL path and optionally two or three sample paths required");
@@ -546,11 +621,15 @@ int wmain(int argc, wchar_t** argv) {
             if (argc == 5) real_count(api, argv[4], 78987, true);
         } else {
             fixture::TempDir root;
+            const fs::path dll_dir = fs::path(argv[1]).parent_path();
+            std::error_code ec;
+            std::filesystem::remove(dll_dir / L"dtview.ini", ec);  // discard a stale ini from a crashed run
             cases(api, root.path);
             virtual_cf_cases(api, root.path);
             virtual_cfe_cases(api, root.path);
             legacy_cases(api, root.path);
             legacy_catalog_size_limit();
+            config_folders_toggle_cases(api, root.path, dll_dir);
         }
         return 0;
     } catch (const std::exception& err) { std::cerr << err.what() << '\n'; return 1; }
