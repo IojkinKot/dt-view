@@ -40,7 +40,7 @@ inline void record_start(Bytes& out, bool first, std::string_view name, unsigned
     out.insert(out.end(), {0x82, 0xc1});
 }
 inline void folder_end(Bytes& out) { out.insert(out.end(), {0x20, 0x20, 0x20}); }
-inline void users(Bytes& out) { byte_value(out, 0xfa, "Users"); }
+inline void users(Bytes& out) { byte_value(out, 0xfa, "Users"); out.insert(out.end(), {0xc1, 0x20}); }
 inline Bytes cf_version(bool wide) {
     const std::string_view text = wide ? "\xef\xbb\xbf{\r\n{216,0,\r\n{80327,0}\r\n}\r\n}"
                                       : "\xef\xbb\xbf{\r\n{216,0}\r\n}";

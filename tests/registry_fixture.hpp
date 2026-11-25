@@ -1,5 +1,6 @@
 #pragma once
 #include "cfe_fixture.hpp"
+#include <tuple>
 
 namespace fixture {
 using Guid = std::array<std::uint8_t, 16>;
@@ -12,6 +13,31 @@ inline void text16(Bytes& out, std::u16string_view text) {
     out.push_back(static_cast<std::uint8_t>(0x96 + width));
     le(out, text.size(), width);
     for (const auto c : text) le(out, c, 2);
+}
+inline void user_row(Bytes& out, bool first, const Guid& guid, std::u16string_view name, std::u16string_view descr) {
+    out.push_back(first ? 0xc2 : 0xe2);
+    out.push_back(0x95);
+    out.insert(out.end(), guid.begin(), guid.end());
+    out.push_back(0x82);
+    if (name.empty()) out.push_back(0x81); else text16(out, name);
+    out.push_back(0x82);
+    if (descr.empty()) out.push_back(0x81); else text16(out, descr);
+    out.push_back(0x81);                       // column 4: NULL
+    out.insert(out.end(), {0x82, 0x91}); le(out, 123, 8);  // column 5: number
+    out.insert(out.end(), {0x82, 0x84});       // column 6: number 3
+    out.insert(out.end(), {0x82, 0x82});       // column 7: number 1
+    out.insert(out.end(), {0x82, 0xc1});       // column 8: blob open
+    byte_value(out, 0x9a, "user-blob");        // column 8: blob bytes
+    out.push_back(0x20);                       // column 8: blob close
+}
+inline void users_section(Bytes& out, std::string_view name,
+                          const std::vector<std::tuple<Guid, std::u16string, std::u16string>>& rows) {
+    byte_value(out, 0xfa, name);
+    out.push_back(0xc1);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        user_row(out, i == 0, std::get<0>(rows[i]), std::get<1>(rows[i]), std::get<2>(rows[i]));
+    if (!rows.empty()) out.push_back(0x20);
+    out.push_back(0x20);
 }
 inline void registry_row(Bytes& out, bool first, const RegistryEntry& row) {
     out.insert(out.end(), {static_cast<std::uint8_t>(first ? 0xc2 : 0xe2), 0x95});
