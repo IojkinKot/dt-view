@@ -8,7 +8,7 @@
 namespace dt {
 namespace {
 constexpr std::uint64_t byte_budget = 512ULL * 1024 * 1024;
-constexpr std::size_t max_rows = 100000;
+constexpr std::size_t max_rows = 100000, max_depth = 96;
 
 unsigned tag(const Token& token) noexcept { return token.flags | token.opcode; }
 [[noreturn]] void corrupt(const char* why) { throw Error(Fault::corrupt, why); }
@@ -37,8 +37,18 @@ std::u16string guid_text(const Token& token) {
     return text;
 }
 
+std::u16string utf8_to_u16(const std::string& bytes) {
+    if (bytes.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::u16string result(static_cast<std::size_t>(n), u'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()),
+                        reinterpret_cast<wchar_t*>(result.data()), n);
+    return result;
+}
+
 // One nullable string column: 0x81 (NULL) -> empty; 0x82 -> a value token that
-// is either UTF-16 text or 0x81 (empty).
+// is UTF-16 text, a UTF-8 byte string, or 0x81 (empty).
 std::u16string string_column(Reader& reader) {
     const auto flag = take(reader);
     if (tag(flag) == 0x81) return {};
@@ -46,21 +56,33 @@ std::u16string string_column(Reader& reader) {
     const auto value = take(reader);
     if (const auto* text = std::get_if<std::u16string>(&value.value)) return *text;
     if (tag(value) == 0x81) return {};
+    if (const auto* blob = std::get_if<BlobLength>(&value.value)) {
+        std::string bytes;
+        bytes.reserve(static_cast<std::size_t>(blob->bytes));
+        reader.read_blob(blob->bytes, [&](const auto* p, auto n) {
+            bytes.append(reinterpret_cast<const char*>(p), n);
+        });
+        return utf8_to_u16(bytes);
+    }
     corrupt("unexpected Users string field value");
 }
 
-// Skips one column value of any supported kind: NULL, scalar, or a blob.
-void skip_column(Reader& reader) {
-    const auto flag = take(reader);
-    if (tag(flag) == 0x81) return;
-    if (tag(flag) != 0x82) corrupt("unexpected Users column marker");
-    const auto value = take(reader);
-    if (tag(value) == 0xc1) {
-        const auto blob = take(reader);
-        const auto* length = std::get_if<BlobLength>(&blob.value);
-        if (!length) corrupt("expected Users blob length");
-        reader.read_blob(length->bytes, {});
-        expect(take(reader), 0x20);
+void discard(Reader& reader, const Token& token) {
+    if (const auto* blob = std::get_if<BlobLength>(&token.value)) reader.read_blob(blob->bytes, {});
+}
+// Skips the columns after Name/Descr until the row's closing token, which is
+// returned. Tracks nesting so a blob column (0xc1 ... 0xa2/0x20) is skipped as
+// one unit and the row close (0xe2/0x20) is not mistaken for a blob close.
+Token row_close(Reader& reader) {
+    auto current = take(reader);
+    std::size_t depth = 1;
+    for (;;) {
+        if (current.flags & 0x20) {
+            if (--depth == 0) return current;
+        }
+        if ((current.flags & 0x40) && ++depth > max_depth) limit("Users nesting limit exceeded");
+        discard(reader, current);
+        current = take(reader);
     }
 }
 
@@ -109,9 +131,8 @@ std::vector<UserRow> read_users(Reader& reader, FolderBoundary boundary, const s
         user.id = guid_text(guid);
         user.name = string_column(reader);
         user.descr = string_column(reader);
-        for (unsigned i = 0; i < 5; ++i) skip_column(reader);
+        row = row_close(reader);
         rows.push_back(std::move(user));
-        row = take(reader);
         if (tag(row) != 0xe2) break;
     }
     expect(row, 0x20);

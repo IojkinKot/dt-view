@@ -78,6 +78,56 @@ void rejects_malformed_section(const std::filesystem::path& file) {
     catch (const dt::Error& err) { failed = err.fault == dt::Fault::unsupported; }
     check(failed, "malformed Users section reports an unsupported framing token");
 }
+
+void reads_wide_spr_rows(const std::filesystem::path& file) {
+    Bytes tail;
+    byte_value(tail, 0xfa, "UsersSpr");
+    tail.push_back(0xc1);
+    // One row in the wider UsersSpr layout: the blob column closes with 0xa2
+    // (not 0x20) and three more columns follow it.
+    tail.push_back(0xc2);
+    tail.push_back(0x95);
+    tail.insert(tail.end(), ext_guid1.begin(), ext_guid1.end());
+    tail.push_back(0x82); text16(tail, u"ЛукинаЛП (продавец)");   // Name
+    tail.push_back(0x82); text16(tail, u"Лукина Лидия Петровна"); // Descr
+    tail.push_back(0x81);                          // col4 NULL
+    tail.insert(tail.end(), {0x82, 0x91}); le(tail, 123, 8);  // col5
+    tail.insert(tail.end(), {0x82, 0x8b}); le(tail, 123, 1);  // col6 (0x8b is a 1-byte number)
+    tail.insert(tail.end(), {0x82, 0x82});          // col7
+    tail.insert(tail.end(), {0x82, 0xc1});          // col8 blob open
+    byte_value(tail, 0x9a, "wide-blob");
+    tail.push_back(0xa2);                           // col8 blob close (0xa2)
+    tail.insert(tail.end(), {0x82, 0x82});          // col9
+    tail.push_back(0x81);                           // col10 NULL
+    tail.insert(tail.end(), {0x82, 0x91}); le(tail, 789, 8);  // col11
+    tail.push_back(0x20);                           // row close
+    tail.push_back(0x20);                           // section close
+    const auto rows = read_users_section(file, tail);
+    check(rows.size() == 1 && rows[0].id == u"5D4D0C6B-E806-11F1-A2E0-4CCC6AFDEC91" &&
+          rows[0].name == u"ЛукинаЛП (продавец)" && rows[0].descr == u"Лукина Лидия Петровна",
+          "wider UsersSpr layout with extra columns and 0xa2 blob close is decoded");
+}
+
+void reads_byte_string_names(const std::filesystem::path& file) {
+    Bytes tail;
+    byte_value(tail, 0xfa, "Users");
+    tail.push_back(0xc1);
+    tail.push_back(0xc2);
+    tail.push_back(0x95);
+    tail.insert(tail.end(), ext_guid1.begin(), ext_guid1.end());
+    tail.push_back(0x82); byte_value(tail, 0x9a, "admin");     // Name as UTF-8 byte string
+    tail.push_back(0x82); byte_value(tail, 0x9a, "EDIEvents"); // Descr as UTF-8 byte string
+    tail.push_back(0x81);                                      // col4 NULL
+    tail.insert(tail.end(), {0x82, 0x91}); le(tail, 1, 8);     // col5
+    tail.insert(tail.end(), {0x82, 0x8b}); le(tail, 1, 1);     // col6
+    tail.insert(tail.end(), {0x82, 0x82});                     // col7
+    tail.insert(tail.end(), {0x82, 0xc1}); byte_value(tail, 0x9a, "x"); tail.push_back(0x20);  // col8 blob
+    tail.push_back(0x20);  // row close
+    tail.push_back(0x20);  // section close
+    const auto rows = read_users_section(file, tail);
+    check(rows.size() == 1 && rows[0].name == u"admin" && rows[0].descr == u"EDIEvents",
+          "byte-string Name/Descr are decoded as UTF-8");
+}
 }
 
 int wmain() {
@@ -89,6 +139,8 @@ int wmain() {
         accepts_users_and_users_spr(path);
         serializes_csv(path);
         rejects_malformed_section(path);
+        reads_wide_spr_rows(path);
+        reads_byte_string_names(path);
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
