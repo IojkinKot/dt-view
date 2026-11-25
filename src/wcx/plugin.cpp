@@ -1,4 +1,5 @@
 #include "wcx/catalog.hpp"
+#include "wcx/timestamp.hpp"
 #include "dt/extension_registry.hpp"
 #include "dt/users.hpp"
 #include "windows/storage.hpp"
@@ -107,11 +108,15 @@ struct Context {
     std::size_t cursor = 0;
     int failure = 0;
     bool indexed = false, pending = false;
+    std::uint32_t archive_time = 0;
     tProcessDataProcW progress_w = nullptr;
     tProcessDataProc progress_a = nullptr;
 
     Context(const wchar_t* path, int open_mode) : mode(open_mode), source_lock(path), reader(path) {
         if (!supported(reader.version())) throw Status{E_NOT_SUPPORTED};
+        FILETIME last_write{};
+        if (GetFileTime(source_lock.handle, nullptr, nullptr, &last_write))
+            archive_time = dos_from_filetime(last_write);
     }
     void notify(std::wstring* name, int bytes) const {
         if (progress_w) {
@@ -164,13 +169,14 @@ struct Context {
                 auto parent = path.substr(0, slash);
                 if (directories.insert(parent).second) catalog.push_back({std::move(parent), true});
             }
-            catalog.push_back({std::move(path), false, files[i].offset, files[i].size});
+            catalog.push_back({std::move(path), false, files[i].offset, files[i].size, std::nullopt, false,
+                               std::string{}, dos_from_dt(files[i].modified)});
         }
         RootNames roots;
         for (const auto& item : catalog) if (item.path.find(L'\\') == item.path.npos) roots.insert(item.path);
         const auto add_plan = [&](std::wstring name, dt::CfPlan plan, bool cfe = false) {
             roots.insert(name);
-            catalog.push_back({std::move(name), false, 0, plan.size(), virtual_plans.size(), cfe});
+            catalog.push_back({std::move(name), false, 0, plan.size(), virtual_plans.size(), cfe, std::string{}, archive_time});
             virtual_plans.push_back(std::move(plan));
         };
         for (const bool saved : {false, true}) {
@@ -189,7 +195,8 @@ struct Context {
             if (roots.count(name) == 0) {
                 auto csv = dt::users_csv(users);
                 roots.insert(name);
-                catalog.push_back({std::move(name), false, 0, static_cast<std::uint64_t>(csv.size()), std::nullopt, false, std::move(csv)});
+                catalog.push_back({std::move(name), false, 0, static_cast<std::uint64_t>(csv.size()), std::nullopt, false,
+                                   std::move(csv), archive_time});
             }
         }
         std::vector<dt::ExtensionRow> extensions;
@@ -255,7 +262,8 @@ void common_header(Header& out, const Item& item, const std::basic_string<Char>&
     copy_name(out.FileName, name);
     out.ArcName[0] = {};
     out.PackSize = 0;  // No independent packed stream for the entry.
-    out.Flags = out.HostOS = out.FileCRC = out.FileTime = out.UnpVer = out.Method = 0;
+    out.Flags = out.HostOS = out.FileCRC = out.UnpVer = out.Method = 0;
+    out.FileTime = static_cast<int>(item.file_time);
     out.FileAttr = item.directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
     out.CmtSize = out.CmtState = 0;
 }

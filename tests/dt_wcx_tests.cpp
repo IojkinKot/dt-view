@@ -2,6 +2,7 @@
 #include "dt/users.hpp"
 #include "wcx/catalog.hpp"
 #include "wcx/sdk.hpp"
+#include "wcx/timestamp.hpp"
 #include <cstring>
 #include <iostream>
 #include <iterator>
@@ -686,6 +687,69 @@ void config_folders_toggle_cases(const Api& api, const std::filesystem::path& ba
     }
 }
 
+void timestamp_unit_cases() {
+    check(wcx::dos_from_dt(0) == 0, "zero DT timestamp has no DOS time");
+    check(wcx::dos_from_dt(638397614460000ULL) == 0x58221883, "DT timestamp encodes to DOS date/time");
+    check(wcx::dos_from_dt(11) == 0, "pre-epoch DT timestamp is unrepresentable");
+    check(wcx::dos_from_dt(UINT64_MAX) == 0, "overflowing DT timestamp is rejected");
+
+    SYSTEMTIME local_st{};
+    local_st.wYear = 2024; local_st.wMonth = 1; local_st.wDay = 2; local_st.wHour = 3; local_st.wMinute = 4; local_st.wSecond = 6;
+    SYSTEMTIME utc_st{};
+    check(TzSpecificLocalTimeToSystemTime(nullptr, &local_st, &utc_st), "local wall clock to UTC");
+    FILETIME utc{};
+    check(SystemTimeToFileTime(&utc_st, &utc), "UTC to FILETIME");
+    check(wcx::dos_from_filetime(utc) == wcx::dos_from_system_time(local_st),
+          "archive FILETIME round-trips to local DOS time");
+}
+void timestamp_integration_cases(const Api& api, const fs::path& base) {
+    using namespace fixture;
+    const auto list_file_times = [&](const fs::path& sample) {
+        Archive run(api, sample, PK_OM_LIST);
+        std::map<std::wstring, std::uint32_t> times;
+        tHeaderDataExW h{};
+        int status;
+        while ((status = api.read(run.handle, &h)) == 0) {
+            times.emplace(h.FileName, static_cast<std::uint32_t>(h.FileTime));
+            run.skip();
+        }
+        check(status == E_END_ARCHIVE, "timestamp catalog ends normally");
+        return times;
+    };
+    {
+        const auto sample = base / L"dated-record.dt";
+        auto tokens = prefix();
+        folder_start(tokens, "Files");
+        record_start_64(tokens, true, "dated.bin", 3, 0, 638397614460000ULL, 0);
+        byte_value(tokens, 0x9a, "xyz");
+        folder_end(tokens);
+        users(tokens);
+        save(sample, fixture::dt(tokens));
+        const auto times = list_file_times(sample);
+        check(times.count(L"Files\\dated.bin") && times.at(L"Files\\dated.bin") == 0x58221883,
+              "record modification time surfaces as DOS FileTime");
+        check(times.count(L"Files") && times.at(L"Files") == 0, "synthesized directory has no date");
+    }
+    {
+        const auto sample = base / L"dated-virtual.dt";
+        save(sample, fixture::dt(configuration(true)));
+        SYSTEMTIME local_st{};
+        local_st.wYear = 2024; local_st.wMonth = 1; local_st.wDay = 2; local_st.wHour = 3; local_st.wMinute = 4; local_st.wSecond = 6;
+        SYSTEMTIME utc_st{};
+        check(TzSpecificLocalTimeToSystemTime(nullptr, &local_st, &utc_st), "local wall clock to UTC for archive");
+        FILETIME utc{};
+        check(SystemTimeToFileTime(&utc_st, &utc), "UTC FILETIME for archive");
+        const HANDLE fh = CreateFileW(sample.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(fh != INVALID_HANDLE_VALUE, "open archive to set last-write time");
+        check(SetFileTime(fh, nullptr, nullptr, &utc), "set archive last-write time");
+        CloseHandle(fh);
+        const auto expected = wcx::dos_from_system_time(local_st);
+        const auto times = list_file_times(sample);
+        check(times.count(L"Config.cf") && times.at(L"Config.cf") == expected,
+              "virtual CF uses the archive last-write time");
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
     try {
         check(argc == 2 || argc == 4 || argc == 5, "WCX DLL path and optionally two or three sample paths required");
@@ -707,6 +771,8 @@ int wmain(int argc, wchar_t** argv) {
             virtual_users_cases(sandbox, root.path);
             legacy_cases(sandbox, root.path);
             legacy_catalog_size_limit();
+            timestamp_unit_cases();
+            timestamp_integration_cases(sandbox, root.path);
             config_folders_toggle_cases(sandbox, root.path, root.path);
         }
         return 0;

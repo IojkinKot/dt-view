@@ -39,6 +39,21 @@ inline void record_start(Bytes& out, bool first, std::string_view name, unsigned
     le(out, declared, 4);
     out.insert(out.end(), {0x82, 0xc1});
 }
+inline void record_start_64(Bytes& out, bool first, std::string_view name, unsigned declared,
+                            std::uint64_t created, std::uint64_t modified, std::uint64_t flags = 0) {
+    out.push_back(first ? 0xc2 : 0xe2);
+    byte_value(out, 0x9a, name);
+    const auto attribute = [&](std::uint64_t value) {
+        if (!value) out.insert(out.end(), {0x82, 0x81});
+        else { out.insert(out.end(), {0x82, 0x91}); le(out, value, 8); }
+    };
+    attribute(created);
+    attribute(modified);
+    attribute(flags);
+    out.insert(out.end(), {0x82, 0x8f});
+    le(out, declared, 4);
+    out.insert(out.end(), {0x82, 0xc1});
+}
 inline void folder_end(Bytes& out) { out.insert(out.end(), {0x20, 0x20, 0x20}); }
 inline void users(Bytes& out) { byte_value(out, 0xfa, "Users"); out.insert(out.end(), {0xc1, 0x20}); }
 inline Bytes cf_version(bool wide) {
