@@ -74,9 +74,12 @@ struct Archive {
 };
 int cancelled = 0;
 int WINAPI cancel(WCHAR* path, int n) {
-    if (path && std::wstring_view(path) == L"Config\\А.bin") cancelled += n;
+    if (!path || n <= 0) return 1;
+    if (std::wstring_view(path) == L"Config\\А.bin") cancelled += n;
     return 0;
 }
+int WINAPI cancel_output(WCHAR*, int n) { return n > 0 ? 0 : 1; }
+int WINAPI cancel_probe(WCHAR*, int n) { return n == 0 ? 0 : 1; }
 int indexing_polls = 0;
 int WINAPI cancel_indexing(WCHAR*, int) { return ++indexing_polls < 2; }
 std::string load(const fs::path& path) {
@@ -611,6 +614,190 @@ void real_count(const Api& api, const fs::path& path, std::size_t expected, bool
     std::cout << "WCX catalog verified: " << raw << " raw records, " << (saved ? 2 : 1) << " virtual CF and "
               << extensions.size() << " virtual CFE entries\n";
 }
+void compressed_entry_cases(const Api& api, const fs::path& base) {
+    const std::string text = "\xef\xbb\xbf{2,1,}";
+    const fixture::Bytes plain(text.begin(), text.end());
+    const auto packed = fixture::deflate_stored(plain);
+    auto tokens = fixture::prefix();
+    fixture::folder_start(tokens, "Params");
+    fixture::record_start(tokens, true, "ea13a2c9.si", static_cast<unsigned>(packed.size()));
+    tokens.push_back(0x9a);
+    tokens.push_back(static_cast<std::uint8_t>(packed.size()));
+    tokens.insert(tokens.end(), packed.begin(), packed.end());
+    tokens.push_back(0x20);
+    fixture::record_start(tokens, false, "plain.inf", 3);
+    fixture::byte_value(tokens, 0x9a, "abc");
+    tokens.push_back(0x20);
+    fixture::record_start(tokens, false, "empty.si", 2);
+    tokens.insert(tokens.end(), {0x9a, 2, 0x03, 0x00});
+    fixture::folder_end(tokens);
+    fixture::users(tokens);
+    const auto sample = base / L"compressed.dt";
+    fixture::save(sample, fixture::dt(tokens));
+    const auto file = base / L"ea13a2c9.si";
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        const auto group = run.header();
+        check(std::wstring_view(group.FileName) == L"Params" && (group.FileAttr & FILE_ATTRIBUTE_DIRECTORY),
+              "Params directory");
+        run.skip();
+        const auto header = run.header();
+        check(std::wstring_view(header.FileName) == L"Params\\ea13a2c9.si" && unpacked(header) == packed.size(),
+              "compressed header keeps stored size");
+        auto path = file.wstring();
+        check(run.process(PK_EXTRACT, nullptr, path.data()) == 0 && load(file) == text, "compressed entry is inflated");
+        const auto plain_header = run.header();
+        check(std::wstring_view(plain_header.FileName) == L"Params\\plain.inf" && unpacked(plain_header) == 3,
+              "plain header keeps its size");
+        auto plain_path = (base / L"plain.inf").wstring();
+        check(run.process(PK_EXTRACT, nullptr, plain_path.data()) == 0 && load(base / L"plain.inf") == "abc",
+              "plain entry stays raw");
+        const auto empty_header = run.header();
+        check(std::wstring_view(empty_header.FileName) == L"Params\\empty.si" && unpacked(empty_header) == 2,
+              "compressed-empty header keeps stored size");
+        auto empty_path = (base / L"empty.si").wstring();
+        check(run.process(PK_EXTRACT, nullptr, empty_path.data()) == 0 && load(base / L"empty.si").empty(),
+              "compressed-empty entry extracts nothing");
+    }
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        (void)run.header();
+        run.skip();
+        (void)run.header();
+        auto path = (base / L"must-not-write.si").wstring();
+        check(run.process(PK_TEST, nullptr, path.data()) == 0 && !fs::exists(base / L"must-not-write.si"),
+              "compressed test does not write");
+    }
+    {
+        fixture::save(file, {'o', 'l', 'd'});
+        Archive run(api, sample, PK_OM_EXTRACT);
+        (void)run.header();
+        run.skip();
+        (void)run.header();
+        api.progress(run.handle, cancel_output);
+        auto path = file.wstring();
+        check(run.process(PK_EXTRACT, nullptr, path.data()) == E_EABORTED && load(file) == "old",
+              "cancelled decompression keeps destination");
+    }
+    {
+        fixture::save(file, {'o', 'l', 'd'});
+        Archive run(api, sample, PK_OM_EXTRACT);
+        (void)run.header();
+        run.skip();
+        (void)run.header();
+        api.progress(run.handle, cancel_probe);
+        auto path = file.wstring();
+        check(run.process(PK_EXTRACT, nullptr, path.data()) == E_EABORTED && load(file) == "old",
+              "cancelled probe keeps destination");
+    }
+    {
+        auto broken = packed;
+        broken.pop_back();
+        auto t = fixture::prefix();
+        fixture::folder_start(t, "Params");
+        fixture::record_start(t, true, "broken.si", static_cast<unsigned>(broken.size()));
+        t.push_back(0x9a);
+        t.push_back(static_cast<std::uint8_t>(broken.size()));
+        t.insert(t.end(), broken.begin(), broken.end());
+        fixture::folder_end(t);
+        fixture::users(t);
+        const auto broken_sample = base / L"broken.dt";
+        fixture::save(broken_sample, fixture::dt(t));
+        Archive run(api, broken_sample, PK_OM_EXTRACT);
+        (void)run.header();
+        run.skip();
+        (void)run.header();
+        auto path = (base / L"broken.si").wstring();
+        const std::string expected_raw(reinterpret_cast<const char*>(broken.data()), broken.size());
+        check(run.process(PK_EXTRACT, nullptr, path.data()) == 0 && load(base / L"broken.si") == expected_raw,
+              "incomplete stream is extracted raw");
+    }
+}
+void real_compressed_sample(const Api& api, const fs::path& path) {
+    fixture::TempDir dir;
+    const auto dest = dir.path / L"ea13a2c9.si";
+    Archive run(api, path, PK_OM_EXTRACT);
+    for (;;) {
+        tHeaderDataExW out{};
+        const auto status = api.read(run.handle, &out);
+        if (status == E_END_ARCHIVE) throw std::runtime_error("sample .si not found");
+        if (status != 0) throw std::runtime_error("sample ReadHeaderExW error: " + std::to_string(status));
+        if (std::wstring_view(out.FileName) == L"Params\\ea13a2c9-0c2f-40fa-b855-710387e3271d.si") {
+            check(unpacked(out) == 10094, "sample .si stored size");
+            auto name = dest.wstring();
+            check(run.process(PK_EXTRACT, nullptr, name.data()) == 0, "extract sample .si");
+            const auto data = load(dest);
+            check(data.size() == 59127 && data.rfind("\xef\xbb\xbf{2,1,", 0) == 0, "sample .si is inflated");
+            return;
+        }
+        run.skip();
+    }
+}
+fixture::Bytes xor_masked(const fixture::Bytes& text, const fixture::Bytes& mask) {
+    fixture::Bytes out;
+    out.push_back(static_cast<std::uint8_t>(mask.size()));
+    out.insert(out.end(), mask.begin(), mask.end());
+    for (std::size_t i = 0; i < text.size(); ++i) out.push_back(static_cast<std::uint8_t>(text[i] ^ mask[i % mask.size()]));
+    return out;
+}
+void masked_entry_cases(const Api& api, const fs::path& base) {
+    const std::string text = "\xef\xbb\xbf{1,0}";
+    const fixture::Bytes plain(text.begin(), text.end());
+    const auto packed = xor_masked(plain, {0x10, 0x20, 0x30});
+    auto tokens = fixture::prefix();
+    fixture::folder_start(tokens, "Params");
+    fixture::record_start(tokens, true, "users.usr", static_cast<unsigned>(packed.size()));
+    tokens.push_back(0x9a);
+    tokens.push_back(static_cast<std::uint8_t>(packed.size()));
+    tokens.insert(tokens.end(), packed.begin(), packed.end());
+    fixture::folder_end(tokens);
+    fixture::users(tokens);
+    const auto sample = base / L"masked.dt";
+    fixture::save(sample, fixture::dt(tokens));
+    const auto file = base / L"users.usr";
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        const auto group = run.header();
+        check(std::wstring_view(group.FileName) == L"Params" && (group.FileAttr & FILE_ATTRIBUTE_DIRECTORY),
+              "masked Params directory");
+        run.skip();
+        const auto header = run.header();
+        check(std::wstring_view(header.FileName) == L"Params\\users.usr" && unpacked(header) == packed.size(),
+              "masked header keeps stored size");
+        auto path = file.wstring();
+        check(run.process(PK_EXTRACT, nullptr, path.data()) == 0 && load(file) == text, "masked entry is decoded");
+    }
+    {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        (void)run.header();
+        run.skip();
+        (void)run.header();
+        auto path = (base / L"masked-test.usr").wstring();
+        check(run.process(PK_TEST, nullptr, path.data()) == 0 && !fs::exists(base / L"masked-test.usr"),
+              "masked test does not write");
+    }
+}
+void real_masked_sample(const Api& api, const fs::path& path) {
+    fixture::TempDir dir;
+    const auto dest = dir.path / L"users.usr";
+    Archive run(api, path, PK_OM_EXTRACT);
+    for (;;) {
+        tHeaderDataExW out{};
+        const auto status = api.read(run.handle, &out);
+        if (status == E_END_ARCHIVE) throw std::runtime_error("sample users.usr not found");
+        if (status != 0) throw std::runtime_error("sample ReadHeaderExW error: " + std::to_string(status));
+        if (std::wstring_view(out.FileName) == L"Params\\users.usr") {
+            check(unpacked(out) == 483, "sample users.usr stored size");
+            auto name = dest.wstring();
+            check(run.process(PK_EXTRACT, nullptr, name.data()) == 0, "extract sample users.usr");
+            const auto data = load(dest);
+            check(data.size() == 458 && data.rfind("\xef\xbb\xbf{1,", 0) == 0 && data.back() == '}',
+                  "sample users.usr is decoded");
+            return;
+        }
+        run.skip();
+    }
+}
 }
 fixture::Bytes toggle_folders() {
     auto out = fixture::prefix();
@@ -756,7 +943,9 @@ int wmain(int argc, wchar_t** argv) {
         const Api api(argv[1]);
         if (argc >= 4) {
             real_count(api, argv[2], 3042, false, true);
+            real_masked_sample(api, argv[2]);
             real_count(api, argv[3], 722);
+            real_compressed_sample(api, argv[3]);
             if (argc == 5) real_count(api, argv[4], 78987, true, true);
         } else {
             fixture::TempDir root;
@@ -766,6 +955,8 @@ int wmain(int argc, wchar_t** argv) {
             check(!ec, "copy WCX DLL into test sandbox");
             const Api sandbox(sandbox_dll.c_str());
             cases(sandbox, root.path);
+            compressed_entry_cases(sandbox, root.path);
+            masked_entry_cases(sandbox, root.path);
             virtual_cf_cases(sandbox, root.path);
             virtual_cfe_cases(sandbox, root.path);
             virtual_users_cases(sandbox, root.path);

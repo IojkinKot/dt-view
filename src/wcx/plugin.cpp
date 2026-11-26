@@ -1,6 +1,8 @@
 #include "wcx/catalog.hpp"
 #include "wcx/timestamp.hpp"
 #include "dt/extension_registry.hpp"
+#include "dt/inflate.hpp"
+#include "dt/xor_mask.hpp"
 #include "dt/users.hpp"
 #include "windows/storage.hpp"
 #include "wcx/settings.hpp"
@@ -338,7 +340,26 @@ int process(Context& ctx, int op, const WCHAR* dir, const WCHAR* name) {
         } else if (!item.in_memory.empty()) {
             sink(reinterpret_cast<const std::uint8_t*>(item.in_memory.data()), item.in_memory.size());
         } else {
-            ctx.spool->copy(item.offset, item.size, sink);
+            const dt::InflateRead read = [&](std::uint64_t offset, std::uint64_t length, const dt::Sink& copy) {
+                ctx.spool->copy(offset, length, [&](const auto* data, auto n) {
+                    ctx.check_scan_cancel();
+                    copy(data, n);
+                });
+            };
+            const dt::InflateRead counted = [&](std::uint64_t offset, std::uint64_t length, const dt::Sink& copy) {
+                ctx.spool->copy(offset, length, [&](const auto* data, auto n) {
+                    copy(data, n);
+                    ctx.notify(&progress_name, static_cast<int>(n));
+                });
+            };
+            const dt::Sink write = [&](const auto* data, auto n) { if (output) output->append(data, n); };
+            if (dt::is_raw_deflate(read, item.offset, item.size)) {
+                dt::inflate_raw(counted, item.offset, item.size, write);
+            } else if (dt::is_xor_masked(read, item.offset, item.size)) {
+                dt::unmask_xor(counted, item.offset, item.size, write);
+            } else {
+                ctx.spool->copy(item.offset, item.size, sink);
+            }
         }
         if (!item.size) ctx.notify(&progress_name, 0);
         if (output) output->commit();

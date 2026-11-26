@@ -29,6 +29,10 @@ inline Bytes dt(const Bytes& input, char version = '3') {
     } while (pos < input.size());
     return out;
 }
+inline Bytes deflate_stored(const Bytes& input) {
+    auto packed = dt(input);
+    return {packed.begin() + 9, packed.end()};
+}
 inline Bytes dt_with_invalid_tail(const Bytes& tokens) {
     check(tokens.size() <= 65535, "one stored block followed by an invalid block");
     auto packed = dt(tokens);
