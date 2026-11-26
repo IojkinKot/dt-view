@@ -195,7 +195,7 @@ struct Context {
         if (!users.empty()) {
             std::wstring name = boundary == dt::FolderBoundary::users_spr ? L"UsersSpr.csv" : L"Users.csv";
             if (roots.count(name) == 0) {
-                auto csv = dt::users_csv(users);
+                auto csv = dt::users_csv(users, boundary == dt::FolderBoundary::users_spr);
                 roots.insert(name);
                 catalog.push_back({std::move(name), false, 0, static_cast<std::uint64_t>(csv.size()), std::nullopt, false,
                                    std::move(csv), archive_time});

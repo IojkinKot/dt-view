@@ -22,11 +22,11 @@ inline void user_row(Bytes& out, bool first, const Guid& guid, std::u16string_vi
     if (name.empty()) out.push_back(0x81); else text16(out, name);
     out.push_back(0x82);
     if (descr.empty()) out.push_back(0x81); else text16(out, descr);
-    out.push_back(0x81);                       // column 4: NULL
-    out.insert(out.end(), {0x82, 0x91}); le(out, 123, 8);  // column 5: number
-    out.insert(out.end(), {0x82, 0x84});       // column 6: number 3
-    out.insert(out.end(), {0x82, 0x82});       // column 7: number 1
-    out.insert(out.end(), {0x82, 0xc1});       // column 8: blob open
+    out.push_back(0x81);                                  // column 4 (OSNAME): NULL
+    out.insert(out.end(), {0x82, 0x91}); le(out, 639022433310000, 8);  // column 5 (CHANGED)
+    out.insert(out.end(), {0x82, 0x84});                  // column 6 (ROLESID): 3
+    out.insert(out.end(), {0x82, 0x82});                  // column 7 (SHOW): true
+    out.insert(out.end(), {0x82, 0xc1});                  // column 8 (DATA): blob open
     byte_value(out, 0x9a, "user-blob");        // column 8: blob bytes
     out.push_back(0x20);                       // column 8: blob close
 }

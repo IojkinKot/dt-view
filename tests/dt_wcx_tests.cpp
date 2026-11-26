@@ -454,10 +454,20 @@ void virtual_users_cases(const Api& api, const std::filesystem::path& base) {
     using namespace fixture;
     const auto sample = base / L"virtual-users.dt";
     const auto staged = base / L"users-output.csv";
-    const std::vector<dt::UserRow> rows{
-        {u"5D4D0C6B-E806-11F1-A2E0-4CCC6AFDEC91", u"Администратор", u""},
-        {u"44293082-D41A-4A24-BC60-D1D7609C6C37", u"ОтправкаСерверныхОповещений", u"Заметка"}
-    };
+    dt::UserRow first;
+    first.id = u"5D4D0C6B-E806-11F1-A2E0-4CCC6AFDEC91";
+    first.name = u"Администратор";
+    dt::UserRow second;
+    second.id = u"44293082-D41A-4A24-BC60-D1D7609C6C37";
+    second.name = u"ОтправкаСерверныхОповещений";
+    second.descr = u"Заметка";
+    for (auto* row : {&first, &second}) {
+        row->changed = 639022433310000;
+        row->roles_id = 3;
+        row->show = true;
+        row->data = "757365722D626C6F62";  // The fixture's "user-blob" DATA, not XOR-masked.
+    }
+    const std::vector<dt::UserRow> rows{first, second};
     const auto expected = dt::users_csv(rows);
 
     const auto list = [&] {
@@ -777,6 +787,30 @@ void masked_entry_cases(const Api& api, const fs::path& base) {
               "masked test does not write");
     }
 }
+void real_users_csv(const Api& api, const fs::path& path, bool spr, const std::vector<std::string_view>& needles) {
+    fixture::TempDir dir;
+    const auto dest = dir.path / L"users.csv";
+    Archive run(api, path, PK_OM_EXTRACT);
+    for (;;) {
+        tHeaderDataExW out{};
+        const auto status = api.read(run.handle, &out);
+        if (status == E_END_ARCHIVE) throw std::runtime_error("sample Users CSV not found");
+        if (status != 0) throw std::runtime_error("sample ReadHeaderExW error: " + std::to_string(status));
+        if (std::wstring_view(out.FileName) == (spr ? L"UsersSpr.csv" : L"Users.csv")) {
+            auto name = dest.wstring();
+            check(run.process(PK_EXTRACT, nullptr, name.data()) == 0, "extract sample Users CSV");
+            const auto data = load(dest);
+            const std::string header = spr
+                ? "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,EAuth,AdmRole,UssPrh\r\n"
+                : "Id,Name,Descr,OsName,Changed,RolesId,Show,Data\r\n";
+            check(data.rfind("\xef\xbb\xbf" + header, 0) == 0, "sample Users CSV header");
+            for (const auto needle : needles)
+                check(data.find(needle) != std::string::npos, "sample Users CSV column and decoded DATA");
+            return;
+        }
+        run.skip();
+    }
+}
 void real_masked_sample(const Api& api, const fs::path& path) {
     fixture::TempDir dir;
     const auto dest = dir.path / L"users.usr";
@@ -943,10 +977,15 @@ int wmain(int argc, wchar_t** argv) {
         const Api api(argv[1]);
         if (argc >= 4) {
             real_count(api, argv[2], 3042, false, true);
+            real_users_csv(api, argv[2], false, {",2025-12-25 07:08:51,3,1,\"{91a77aa4-"});
             real_masked_sample(api, argv[2]);
             real_count(api, argv[3], 722);
             real_compressed_sample(api, argv[3]);
-            if (argc == 5) real_count(api, argv[4], 78987, true, true);
+            if (argc == 5) {
+                real_count(api, argv[4], 78987, true, true);
+                real_users_csv(api, argv[4], true,
+                               {",2026-01-15 09:55:02,123,1,\"{6e3ee1de-", ",1,,4294967296\r\n"});
+            }
         } else {
             fixture::TempDir root;
             const auto sandbox_dll = root.path / fs::path(argv[1]).filename();

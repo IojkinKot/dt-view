@@ -1,7 +1,9 @@
 #include "dt/users.hpp"
 #include <windows.h>
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -9,6 +11,7 @@ namespace dt {
 namespace {
 constexpr std::uint64_t byte_budget = 512ULL * 1024 * 1024;
 constexpr std::uint64_t max_string_bytes = 1ULL << 20;
+constexpr std::uint64_t max_data_bytes = 16ULL << 20;
 constexpr std::size_t max_rows = 100000, max_depth = 96;
 
 unsigned tag(const Token& token) noexcept { return token.flags | token.opcode; }
@@ -48,13 +51,44 @@ std::u16string utf8_to_u16(const std::string& bytes) {
     return result;
 }
 
-// One nullable string column: 0x81 (NULL) -> empty; 0x82 -> a value token that
-// is UTF-16 text, a UTF-8 byte string, or 0x81 (empty).
-std::u16string string_column(Reader& reader) {
-    const auto flag = take(reader);
-    if (tag(flag) == 0x81) return {};
-    if (tag(flag) != 0x82) corrupt("unexpected Users string field marker");
-    const auto value = take(reader);
+// 1C timestamps count 100 us intervals from 0001-01-01 and store local wall-clock
+// time, so decode them without a timezone shift.
+std::u16string timestamp_text(std::optional<std::int64_t> ticks) {
+    constexpr std::uint64_t filetime_epoch = 504911232000000000ULL;  // 100 ns to 1601-01-01.
+    if (!ticks || *ticks <= 0) return {};
+    const auto value = static_cast<std::uint64_t>(*ticks);
+    if (value > (std::numeric_limits<std::uint64_t>::max)() / 1000) return {};
+    const auto hundred_ns = value * 1000;
+    if (hundred_ns < filetime_epoch) return {};
+    const auto stamp = hundred_ns - filetime_epoch;
+    const FILETIME ft{static_cast<DWORD>(stamp), static_cast<DWORD>(stamp >> 32)};
+    SYSTEMTIME st{};
+    if (!FileTimeToSystemTime(&ft, &st)) return {};
+    std::u16string text;
+    text.reserve(19);
+    const auto append = [&](unsigned number, unsigned width) {
+        const auto start = text.size();
+        for (unsigned i = 0; i < width; ++i) {
+            text.push_back(static_cast<char16_t>(u'0' + number % 10));
+            number /= 10;
+        }
+        std::reverse(text.begin() + static_cast<std::ptrdiff_t>(start), text.end());
+    };
+    append(st.wYear, 4);
+    text.push_back(u'-');
+    append(st.wMonth, 2);
+    text.push_back(u'-');
+    append(st.wDay, 2);
+    text.push_back(u' ');
+    append(st.wHour, 2);
+    text.push_back(u':');
+    append(st.wMinute, 2);
+    text.push_back(u':');
+    append(st.wSecond, 2);
+    return text;
+}
+
+std::u16string string_value(Reader& reader, const Token& value) {
     if (const auto* text = std::get_if<std::u16string>(&value.value)) return *text;
     if (tag(value) == 0x81) return {};
     if (const auto* blob = std::get_if<BlobLength>(&value.value)) {
@@ -69,12 +103,102 @@ std::u16string string_column(Reader& reader) {
     corrupt("unexpected Users string field value");
 }
 
+std::int64_t number_value(const Token& token) {
+    const auto* number = std::get_if<std::int64_t>(&token.value);
+    if (!number) corrupt("unexpected Users number field");
+    return *number;
+}
+bool bool_value(const Token& token) { return number_value(token) != 0; }
+
+bool masked_text(const std::string& text) {
+    constexpr std::size_t bom = 3;
+    if (text.size() < bom + 2) return false;
+    if (static_cast<unsigned char>(text[0]) != 0xef || static_cast<unsigned char>(text[1]) != 0xbb ||
+        static_cast<unsigned char>(text[2]) != 0xbf || text[bom] != '{')
+        return false;
+    auto last = text.size();
+    while (last && (text[last - 1] == ' ' || text[last - 1] == '\t' || text[last - 1] == '\r' || text[last - 1] == '\n'))
+        --last;
+    return last && text[last - 1] == '}';
+}
+
+std::string hex_text(const std::string& bytes) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    std::string text;
+    text.reserve(bytes.size() * 2);
+    for (const auto byte : bytes) {
+        const auto value = static_cast<unsigned char>(byte);
+        text.push_back(digits[value >> 4]);
+        text.push_back(digits[value & 15]);
+    }
+    return text;
+}
+
+// DATA of a Users row is XOR-masked 1C text: a mask length byte, the mask and
+// the payload, exactly like Params\users.usr. Anything else is kept as hex.
+std::string decode_data(const std::string& raw) {
+    const auto mask_length = raw.empty() ? 0U : static_cast<unsigned>(static_cast<unsigned char>(raw[0]));
+    if (mask_length != 0 && raw.size() >= 5 && mask_length <= raw.size() - 4) {
+        std::string text(raw.size() - 1 - mask_length, '\0');
+        for (std::size_t i = 0; i < text.size(); ++i)
+            text[i] = static_cast<char>(raw[1 + mask_length + i] ^ raw[1 + (i % mask_length)]);
+        if (masked_text(text)) return text.substr(3);  // Drop the UTF-8 BOM.
+    }
+    return hex_text(raw);
+}
+
+std::string data_value(Reader& reader, const Token& value) {
+    if (tag(value) == 0x81) return {};
+    const auto append = [&](std::string& bytes, const auto* p, auto n) {
+        bytes.append(reinterpret_cast<const char*>(p), n);
+    };
+    if (const auto* blob = std::get_if<BlobLength>(&value.value)) {
+        if (blob->bytes > max_data_bytes) limit("Users DATA field too large");
+        std::string bytes;
+        bytes.reserve(static_cast<std::size_t>(blob->bytes));
+        reader.read_blob(blob->bytes, [&](const auto* p, auto n) { append(bytes, p, n); });
+        return decode_data(bytes);
+    }
+    if (!(value.flags & 0x40)) corrupt("expected Users DATA blob");
+    std::string bytes;
+    auto current = take(reader);
+    std::size_t depth = 1;
+    for (;;) {
+        if (current.flags & 0x20) {
+            if (--depth == 0) break;
+        }
+        if (current.flags & 0x40 && ++depth > max_depth) limit("Users nesting limit exceeded");
+        if (const auto* blob = std::get_if<BlobLength>(&current.value)) {
+            if (blob->bytes > max_data_bytes || bytes.size() > max_data_bytes - blob->bytes)
+                limit("Users DATA field too large");
+            bytes.reserve(bytes.size() + static_cast<std::size_t>(blob->bytes));
+            reader.read_blob(blob->bytes, [&](const auto* p, auto n) { append(bytes, p, n); });
+        }
+        current = take(reader);
+    }
+    return decode_data(bytes);
+}
+
+struct Field {
+    bool ended = false;   // The row closed before this field.
+    bool present = false; // False means an explicit NULL marker.
+    Token value{};
+};
+// A nullable field is a 0x81 (NULL) or 0x82 (value follows) marker. Rare writers
+// omit the marker for the last numeric column, so a bare value token is accepted.
+Field next_field(Reader& reader) {
+    auto marker = take(reader);
+    if (marker.flags & 0x20) return {true, false, std::move(marker)};
+    if (tag(marker) == 0x81) return {};
+    if (tag(marker) == 0x82) return {false, true, take(reader)};
+    return {false, true, std::move(marker)};
+}
+
 void discard(Reader& reader, const Token& token) {
     if (const auto* blob = std::get_if<BlobLength>(&token.value)) reader.read_blob(blob->bytes, {});
 }
-// Skips the columns after Name/Descr until the row's closing token, which is
-// returned. Tracks nesting so a blob column (0xc1 ... 0xa2/0x20) is skipped as
-// one unit and the row close (0xe2/0x20) is not mistaken for a blob close.
+// Skips columns until the row's closing token, which is returned. Tracks nesting
+// so a blob column (0xc1 ... 0xa2/0x20) is skipped as one unit.
 Token row_close(Reader& reader) {
     auto current = take(reader);
     std::size_t depth = 1;
@@ -100,8 +224,7 @@ std::string utf8(const std::u16string& text) {
     return result;
 }
 
-std::string csv_field(const std::u16string& field) {
-    const std::string bytes = utf8(field);
+std::string csv_quoted(const std::string& bytes) {
     if (bytes.find_first_of(",\"\r\n") == std::string::npos) return bytes;
     std::string quoted;
     quoted.reserve(bytes.size() + 2);
@@ -112,6 +235,13 @@ std::string csv_field(const std::u16string& field) {
     }
     quoted.push_back('"');
     return quoted;
+}
+std::string csv_field(const std::u16string& field) { return csv_quoted(utf8(field)); }
+std::string csv_number(const std::optional<std::int64_t>& number) {
+    return number ? std::to_string(*number) : std::string{};
+}
+std::string csv_bool(const std::optional<bool>& value) {
+    return value ? (*value ? "1" : "0") : std::string{};
 }
 }
 
@@ -131,10 +261,33 @@ std::vector<UserRow> read_users(Reader& reader, FolderBoundary boundary, const s
         const auto guid = take(reader);
         if (tag(guid) != 0x95) corrupt("expected Users id GUID");
         user.id = guid_text(guid);
-        user.name = string_column(reader);
-        user.descr = string_column(reader);
-        row = row_close(reader);
+        bool ended = false;
+        Token closing{};
+        const auto next = [&] {
+            if (ended) return Field{true, false, {}};
+            auto field = next_field(reader);
+            ended = field.ended;
+            if (field.ended) closing = field.value;
+            return field;
+        };
+        const auto string_field = [&](std::u16string& target) {
+            const auto field = next();
+            if (field.present) target = string_value(reader, field.value);
+        };
+        string_field(user.name);
+        string_field(user.descr);
+        string_field(user.os_name);
+        if (const auto field = next(); field.present) user.changed = number_value(field.value);
+        if (const auto field = next(); field.present) user.roles_id = number_value(field.value);
+        if (const auto field = next(); field.present) user.show = bool_value(field.value);
+        if (const auto field = next(); field.present) user.data = data_value(reader, field.value);
+        // UsersSpr adds EAUTH, ADMROLE and USSPRH; a Users row closes after DATA.
+        if (const auto field = next(); field.present) user.eauth = bool_value(field.value);
+        if (const auto field = next(); field.present) user.adm_role = bool_value(field.value);
+        if (const auto field = next(); field.present) user.uss_prh = number_value(field.value);
+        if (!ended) closing = row_close(reader);
         rows.push_back(std::move(user));
+        row = std::move(closing);
         if (tag(row) != 0xe2) break;
     }
     expect(row, 0x20);
@@ -142,14 +295,34 @@ std::vector<UserRow> read_users(Reader& reader, FolderBoundary boundary, const s
     return rows;
 }
 
-std::string users_csv(const std::vector<UserRow>& rows) {
-    std::string out = "\xEF\xBB\xBF" "Id,Name,Descr\r\n";
+std::string users_csv(const std::vector<UserRow>& rows, bool users_spr) {
+    std::string out = "\xEF\xBB\xBF" "Id,Name,Descr,OsName,Changed,RolesId,Show,Data";
+    if (users_spr) out += ",EAuth,AdmRole,UssPrh";
+    out += "\r\n";
     for (const auto& row : rows) {
         out += csv_field(row.id);
         out.push_back(',');
         out += csv_field(row.name);
         out.push_back(',');
         out += csv_field(row.descr);
+        out.push_back(',');
+        out += csv_field(row.os_name);
+        out.push_back(',');
+        out += csv_field(timestamp_text(row.changed));
+        out.push_back(',');
+        out += csv_number(row.roles_id);
+        out.push_back(',');
+        out += csv_bool(row.show);
+        out.push_back(',');
+        out += csv_quoted(row.data);
+        if (users_spr) {
+            out.push_back(',');
+            out += csv_bool(row.eauth);
+            out.push_back(',');
+            out += csv_bool(row.adm_role);
+            out.push_back(',');
+            out += csv_number(row.uss_prh);
+        }
         out += "\r\n";
     }
     return out;
