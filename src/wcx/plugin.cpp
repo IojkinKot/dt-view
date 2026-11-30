@@ -154,9 +154,10 @@ struct Context {
         }
         dt::CasCollector cas;
         dt::FolderBoundary boundary{};
+        std::int64_t compatibility_mode{};
         const auto files = dt::scan_folders(reader, sink, {
             [&](const dt::Entry& entry, auto i) { return cas.begin(entry, i); }, [&] { cas.end(); }
-        }, &boundary);
+        }, &boundary, &compatibility_mode);
         check_scan_cancel();
         auto names = dtwin::member_paths(files);
         const bool show_config = show_config_folders();
@@ -176,6 +177,11 @@ struct Context {
         }
         RootNames roots;
         for (const auto& item : catalog) if (item.path.find(L'\\') == item.path.npos) roots.insert(item.path);
+        if (roots.insert(L"CompatibilityMode").second) {
+            auto text = std::to_string(compatibility_mode) + "\r\n";
+            catalog.push_back({L"CompatibilityMode", false, 0, static_cast<std::uint64_t>(text.size()),
+                               std::nullopt, false, std::move(text), archive_time});
+        }
         const auto add_plan = [&](std::wstring name, dt::CfPlan plan, bool cfe = false) {
             roots.insert(name);
             catalog.push_back({std::move(name), false, 0, plan.size(), virtual_plans.size(), cfe, std::string{}, archive_time});

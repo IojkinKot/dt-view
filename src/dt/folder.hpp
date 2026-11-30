@@ -21,5 +21,6 @@ struct FolderObserver {
 };
 VersionSet supported_versions() noexcept;
 std::vector<Entry> scan_folders(Reader& reader, const Sink& sink,
-                                const FolderObserver& observer = {}, FolderBoundary* boundary = nullptr);
+                                const FolderObserver& observer = {}, FolderBoundary* boundary = nullptr,
+                                std::int64_t* compatibility_mode = nullptr);
 }

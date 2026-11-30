@@ -257,6 +257,8 @@ void cases(const Api& api, const fs::path& base) {
         const auto empty = list.header();
         check(std::wstring_view(empty.FileName) == L"Files\\B.bin" && empty.UnpSize == 0, "empty file header");
         list.skip();
+        check(std::wstring_view(list.header().FileName) == L"CompatibilityMode", "virtual compatibility file follows raw records");
+        list.skip();
         tHeaderDataExW end{};
         check(api.read(list.handle, &end) == E_END_ARCHIVE, "end of catalog");
     }
@@ -578,6 +580,9 @@ void legacy_cases(const Api& api, const fs::path& base) {
           "ANSI extended header");
     check(process(h, PK_EXTRACT, nullptr, dest_name.data()) == 0 && load(output) == "abc" && ansi_progress_bytes == 3,
           "ANSI extraction and progress callback");
+    check(read(h, &dir) == 0 && std::string_view(dir.FileName) == "CompatibilityMode" && dir.UnpSize == 3,
+          "ANSI classic header for the virtual compatibility file");
+    check(process(h, PK_SKIP, nullptr, nullptr) == 0, "ANSI skip virtual compatibility file");
     check(read(h, &dir) == E_END_ARCHIVE, "ANSI end of catalog");
 }
 void legacy_catalog_size_limit() {
@@ -596,7 +601,7 @@ void legacy_catalog_size_limit() {
 void real_count(const Api& api, const fs::path& path, std::size_t expected, bool expect_saved = false, bool expect_users = false) {
     Archive list(api, path, PK_OM_LIST);
     std::size_t raw = 0;
-    bool config = false, saved = false, users = false;
+    bool config = false, saved = false, users = false, compatibility = false;
     std::map<std::wstring, std::uint64_t> extensions;
     for (;;) {
         tHeaderDataExW out{};
@@ -610,12 +615,13 @@ void real_count(const Api& api, const fs::path& path, std::size_t expected, bool
                 extensions.emplace(name, unpacked(out));
             else if (name == L"ConfigSave.cf") saved = unpacked(out) > 0;
             else if (name == L"Users.csv" || name == L"UsersSpr.csv") users = unpacked(out) > 0;
+            else if (name == L"CompatibilityMode") compatibility = unpacked(out) > 0;
             else ++raw;
         }
         list.skip();
     }
-    check(raw == expected && config && saved == expect_saved && users == expect_users,
-          "real sample WCX raw count and virtual CF/CSV entries");
+    check(raw == expected && config && saved == expect_saved && users == expect_users && compatibility,
+          "real sample WCX raw count and virtual CF, CSV, and CompatibilityMode entries");
     if (expect_saved) {
         check(extensions.size() == 4 && extensions.at(L"Расширение1.cfe") > 0 && extensions.at(L"Расширение1Save.cfe") == 7760 &&
               extensions.at(L"Расширение2.cfe") == 6283 && extensions.at(L"ФормированиеТестовыхДанных.cfe") == 132922,
@@ -871,6 +877,46 @@ std::map<std::wstring, bool> catalog_names(const Api& api, const std::filesystem
     return names;
 }
 
+void compatibility_mode_cases(const Api& api, const fs::path& base) {
+    const auto sample = base / L"compatibility-mode.dt";
+    auto destination = (base / L"compatibility-output").wstring();
+    for (const char version : {'2', '3'}) {
+        fixture::Bytes tokens;
+        fixture::byte_value(tokens, 0x5a, "CompatibilityMode");
+        if (version == '2') tokens.push_back(0x83);
+        else {
+            tokens.push_back(0x8f);
+            fixture::le(tokens, 80504, 4);
+        }
+        fixture::folder_start(tokens, "Config");
+        tokens.push_back(0x20);
+        fixture::users(tokens);
+        fixture::save(sample, fixture::dt(tokens, version));
+        const auto names = catalog_names(api, sample);
+        check(names.count(L"CompatibilityMode") && !names.at(L"CompatibilityMode"),
+              "CompatibilityMode is listed as a root file even with no Folder records");
+
+        const std::string_view expected = version == '2' ? "2\r\n" : "80504\r\n";
+        Archive extract(api, sample, PK_OM_EXTRACT);
+        const auto h = extract.header();
+        check(std::wstring_view(h.FileName) == L"CompatibilityMode" && unpacked(h) == expected.size(),
+              "CompatibilityMode header has the exact decimal text size");
+        check(extract.process(PK_EXTRACT, nullptr, destination.data()) == 0 && load(destination) == expected,
+              "CompatibilityMode extraction returns the original number as text");
+    }
+    auto tokens = fixture::prefix();
+    fixture::folder_start(tokens, "compatibilitymode");
+    fixture::record_start(tokens, true, "raw", 1);
+    fixture::byte_value(tokens, 0x9a, "x");
+    fixture::folder_end(tokens);
+    fixture::users(tokens);
+    fixture::save(sample, fixture::dt(tokens));
+    const auto names = catalog_names(api, sample);
+    check(names.count(L"compatibilitymode") && names.at(L"compatibilitymode") &&
+          names.count(L"compatibilitymode\\raw") && !names.count(L"CompatibilityMode"),
+          "a case-insensitive raw group collision wins over the virtual CompatibilityMode file");
+}
+
 void config_folders_toggle_cases(const Api& api, const std::filesystem::path& base,
                                  const std::filesystem::path& dll_dir) {
     const auto sample = base / L"toggle.dt";
@@ -993,6 +1039,7 @@ int wmain(int argc, wchar_t** argv) {
             std::filesystem::copy_file(argv[1], sandbox_dll, ec);
             check(!ec, "copy WCX DLL into test sandbox");
             const Api sandbox(sandbox_dll.c_str());
+            compatibility_mode_cases(sandbox, root.path);
             cases(sandbox, root.path);
             compressed_entry_cases(sandbox, root.path);
             masked_entry_cases(sandbox, root.path);

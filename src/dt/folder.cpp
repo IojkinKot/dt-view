@@ -127,13 +127,14 @@ void payload(Reader& reader, std::uint64_t remaining, const Sink& sink) {
 VersionSet supported_versions() noexcept { return {false, true, true}; }
 
 std::vector<Entry> scan_folders(Reader& reader, const Sink& sink,
-                                const FolderObserver& observer, FolderBoundary* boundary) {
+                                const FolderObserver& observer, FolderBoundary* boundary,
+                                std::int64_t* compatibility_mode) {
     if (!supported_versions()[static_cast<unsigned>(reader.version() - '1')])
         throw Error(Fault::unsupported, "DT version does not have a supported Folder layout");
     const auto first = take(reader);
     if (tag(first) != 0x5a || short_bytes(reader, first, 0x5a) != "CompatibilityMode")
         throw Error(Fault::unsupported, "unsupported DT preamble");
-    (void)number(take(reader));
+    const auto compatibility = number(take(reader));
     auto section = short_bytes(reader, take(reader), 0xfa);
     const bool version3 = reader.version() == '3';
     if (version3 && section == "IBVersion") {
@@ -200,6 +201,7 @@ std::vector<Entry> scan_folders(Reader& reader, const Sink& sink,
     if (section != "Users" && section != "UsersSpr")
         throw Error(Fault::unsupported, "unsupported section after Folder");
     if (boundary) *boundary = section == "Users" ? FolderBoundary::users : FolderBoundary::users_spr;
+    if (compatibility_mode) *compatibility_mode = compatibility;
     return files;
 }
 }
