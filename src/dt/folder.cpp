@@ -32,6 +32,28 @@ std::string short_bytes(Reader& reader, const Token& token, unsigned expected) {
     });
     return bytes;
 }
+Token skip_preamble_scope(Reader& reader) {
+    constexpr std::size_t max_depth = 96, max_tokens = 100000;
+    std::uint64_t remaining = 16ULL * 1024 * 1024;
+    std::size_t depth = 1;  // The section label has already opened the outer scope.
+    for (std::size_t i = 0; i < max_tokens; ++i) {
+        auto token = take(reader);
+        if ((token.flags & 0x20) && --depth == 0) {
+            // FA closes this scope and opens the next section; leave its label pending.
+            if (tag(token) != 0xfa) corrupt("expected section header after DT preamble scope");
+            return token;
+        }
+        if ((token.flags & 0x40) && ++depth > max_depth)
+            throw Error(Fault::limit, "DT preamble nesting limit exceeded");
+        const auto* blob = std::get_if<BlobLength>(&token.value);
+        const auto* text = std::get_if<std::u16string>(&token.value);
+        const auto bytes = blob ? blob->bytes : text ? static_cast<std::uint64_t>(text->size()) * 2 : 0;
+        if (bytes > remaining) throw Error(Fault::limit, "DT preamble value-byte limit exceeded");
+        remaining -= bytes;
+        if (blob) reader.read_blob(bytes, {});
+    }
+    throw Error(Fault::limit, "DT preamble token limit exceeded");
+}
 std::u16string utf8(std::string_view bytes) {
     if (bytes.empty()) corrupt("empty Folder identifier");
     std::u16string result;
@@ -113,12 +135,21 @@ std::vector<Entry> scan_folders(Reader& reader, const Sink& sink,
         throw Error(Fault::unsupported, "unsupported DT preamble");
     (void)number(take(reader));
     auto section = short_bytes(reader, take(reader), 0xfa);
+    const bool version3 = reader.version() == '3';
+    if (version3 && section == "IBVersion") {
+        (void)number(take(reader));
+        (void)number(take(reader));
+        if (short_bytes(reader, take(reader), 0xfa) != "ConfigVersion")
+            throw Error(Fault::unsupported, "expected ConfigVersion after IBVersion");
+        section = short_bytes(reader, skip_preamble_scope(reader), 0xfa);
+    }
     for (std::size_t count = 0; section == "CustomFlag"; ++count) {
         if (count >= max_flags) throw Error(Fault::limit, "too many DT preamble flags");
         (void)short_bytes(reader, take(reader), 0x9a);
         (void)number(take(reader));
         section = short_bytes(reader, take(reader), 0xfa);
     }
+    if (version3 && section == "Generations") section = short_bytes(reader, skip_preamble_scope(reader), 0xfa);
     if (section != "Folder") throw Error(Fault::unsupported, "expected initial Folder section");
     std::vector<Entry> files;
     std::uint64_t offset = 0;

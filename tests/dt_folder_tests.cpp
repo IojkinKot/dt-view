@@ -43,6 +43,64 @@ void captures_configuration_version_and_attributes(const std::filesystem::path& 
     expected.insert(expected.end(), 4097, 'x');
     check(spool == expected && files[2].offset == version.size() + 1, "capture does not change spool bytes or offsets");
 }
+void extended_preamble_cases(const std::filesystem::path& p) {
+    auto preamble = fixture::prefix();
+    fixture::byte_value(preamble, 0xfa, "IBVersion");
+    preamble.insert(preamble.end(), {0x88, 0x8f});
+    fixture::le(preamble, 80313, 4);
+    fixture::byte_value(preamble, 0xfa, "ConfigVersion");
+    preamble.insert(preamble.end(), {0xcb, 0xd9, 0x81, 0xcf});
+    fixture::le(preamble, 80504, 4);
+    preamble.insert(preamble.end(), {0x82, 0xd5});
+    preamble.insert(preamble.end(), 16, 0);  // GUID value.
+    preamble.insert(preamble.end(), {0x20, 0x20, 0x20});
+    fixture::byte_value(preamble, 0xfa, "CustomFlag");
+    fixture::byte_value(preamble, 0x9a, "test-flag");
+    preamble.push_back(0x82);
+    fixture::byte_value(preamble, 0xfa, "Generations");
+    preamble.insert(preamble.end(), {0xc5, 0xc2});
+    fixture::byte_value(preamble, 0x9a, "\xfa\x06" "Folder");
+    preamble.insert(preamble.end(), {0xe2, 0x81, 0x20, 0x20});
+
+    auto tokens = preamble;
+    const auto folders = fixture::folders();
+    tokens.insert(tokens.end(), folders.begin() + fixture::prefix(true).size(), folders.end());
+    fixture::save(p, fixture::dt(tokens));
+    {
+        dt::Reader r(p);
+        dt::FolderBoundary boundary = dt::FolderBoundary::users_spr;
+        std::string payload;
+        const auto files = dt::scan_folders(r, [&](const auto* data, auto n) {
+            payload.append(reinterpret_cast<const char*>(data), n);
+        }, {}, &boundary);
+        check(files.size() == 2 && files[0].group == u"Config" && files[1].group == u"Files",
+              "lists the real Folder sections after the DT 3 preamble");
+        check(files[0].offset == 0 && files[0].size == 10 && files[1].offset == 10 && files[1].size == 0 &&
+              payload == std::string(fixture::expected_payload, fixture::expected_payload_size),
+              "skipped preamble bytes do not enter the spool or offsets");
+        check(boundary == dt::FolderBoundary::users, "preserves the Users boundary");
+    }
+    reject(p, tokens, dt::Fault::unsupported, "DT 2 does not accept the extended DT 3 preamble", '2');
+
+    auto unknown = preamble;
+    fixture::byte_value(unknown, 0xfa, "UnknownSection");
+    unknown.insert(unknown.end(), folders.begin() + fixture::prefix(true).size(), folders.end());
+    reject(p, unknown, dt::Fault::unsupported, "rejects unknown sections before Folder");
+
+    preamble.pop_back();
+    reject(p, preamble, dt::Fault::corrupt, "rejects truncated Generations");
+
+    auto nested = fixture::prefix();
+    fixture::byte_value(nested, 0xfa, "Generations");
+    nested.insert(nested.end(), 96, 0xc1);
+    reject(p, nested, dt::Fault::limit, "rejects nesting beyond 96 scopes");
+
+    auto huge = fixture::prefix();
+    fixture::byte_value(huge, 0xfa, "Generations");
+    huge.push_back(0x9c);
+    fixture::le(huge, 16 * 1024 * 1024 + 1, 8);
+    reject(p, huge, dt::Fault::limit, "rejects excessive preamble blob size before reading the blob");
+}
 void folder_cases(const std::filesystem::path& p) {
     fixture::save(p, fixture::dt(fixture::folders()));
     {
@@ -110,9 +168,9 @@ void folder_cases(const std::filesystem::path& p) {
 }
 int wmain(int argc, wchar_t** argv) {
     try {
-        check(argc == 1 || argc == 3 || argc == 4, "expected zero, two, or three sample paths");
+        check(argc == 1 || (argc >= 3 && argc <= 5), "expected zero, two, three, or four sample paths");
         if (argc >= 3) {
-            const std::size_t expected[] = {3042, 722, 78987};
+            const std::size_t expected[] = {3042, 722, 78987, 15};
             for (int i = 1; i < argc; ++i) {
                 dt::Reader reader(argv[i]);
                 std::uint64_t emitted = 0;
@@ -126,6 +184,7 @@ int wmain(int argc, wchar_t** argv) {
         fixture::TempDir dir;
         const auto synthetic = dir.path / "synthetic.dt";
         captures_configuration_version_and_attributes(synthetic);
+        extended_preamble_cases(synthetic);
         folder_cases(synthetic);
         return 0;
     } catch (const std::exception& err) { std::cerr << err.what() << '\n'; return 1; }
