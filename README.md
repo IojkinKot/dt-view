@@ -54,6 +54,8 @@ cmake --install build/x64 --config Release --prefix dist/staging
 cmake --install build/x86 --config Release --prefix dist/staging
 ```
 
+В репозитории доступен [обзор архитектуры плагина для разработчиков](docs/architecture.md).
+
 См. также [структуру групп Folder](docs/dt-folder-format.md), [формирование CF](docs/dt-cf-format.md) и [формирование CFE](docs/dt-cfe-format.md). Файлы `dt_samples` не входят в дистрибутив.
 
 Префикс для совместимости 64-битных CF взят из [исходников v8unpack](https://github.com/e8tools/v8unpack/blob/84c2ab5ea0717d505b35745038e625f4917352f1/src/placeholder216.cpp) и распространяется по лицензии MPL 2.0. В исходниках DT View он находится в [cf_wide_prefix.hpp](src/dt/cf_wide_prefix.hpp); в дистрибутиве текст лицензии лежит рядом с плагином под именем `LICENSE-v8unpack.txt`.
