@@ -409,7 +409,7 @@ std::vector<UserRow> read_users(Reader& source, FolderBoundary boundary, const s
 std::string users_csv(const std::vector<UserRow>& rows, bool users_spr) {
     std::string out = "\xEF\xBB\xBF" "Id,Name,Descr,OsName,Changed,RolesId,Show,Data";
     if (users_spr) out += ",EAuth,AdmRole,UssPrh";
-    else append_user_data_header(out);
+    append_user_data_header(out);
     out += "\r\n";
     for (const auto& row : rows) {
         append_csv_field(out, utf8(row.id));
@@ -434,9 +434,8 @@ std::string users_csv(const std::vector<UserRow>& rows, bool users_spr) {
             out += csv_bool(row.adm_role);
             out.push_back(',');
             out += csv_number(row.uss_prh);
-        } else {
-            append_user_data_fields(out, row.data);
         }
+        append_user_data_fields(out, row.data);
         out += "\r\n";
     }
     return out;

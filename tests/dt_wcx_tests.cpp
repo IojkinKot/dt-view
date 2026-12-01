@@ -860,8 +860,8 @@ void user_export_cases(const Api& api, const fs::path& base) {
         check(user_dump.find(",1,{0," + table_row + "}") != std::string::npos, "dump uses decoded DATA as an unquoted group");
         const auto table_csv = process(csv, PK_EXTRACT, static_cast<std::size_t>(unpacked(files.at(csv))));
         check(table_csv.find("Table user") != std::string::npos && table_csv.find("File user") == std::string::npos &&
-              table_csv.find(spr ? ",Data,EAuth,AdmRole,UssPrh\r\n" : ",Data,RoleGuids,LanguageId,") != std::string::npos &&
-              (spr || table_csv.find(",table-hash1,table-hash2,") != std::string::npos), "table CSV remains independent from .usr");
+              table_csv.find(spr ? ",Data,EAuth,AdmRole,UssPrh,RoleGuids,LanguageId," : ",Data,RoleGuids,LanguageId,") != std::string::npos &&
+              table_csv.find(",table-hash1,table-hash2,") != std::string::npos, "table CSV remains independent from .usr");
         const auto n = static_cast<std::size_t>(unpacked(files.at(L"Params\\users.usr.csv")));
         const auto usr_csv = process(L"Params\\users.usr.csv", PK_EXTRACT, n);
         check(usr_csv.find("File user") != std::string::npos && usr_csv.find("Table user") == std::string::npos &&
@@ -898,9 +898,10 @@ void real_users_csv(const Api& api, const fs::path& path, bool spr, const std::v
             check(run.process(PK_EXTRACT, nullptr, name.data()) == 0, "extract sample Users CSV");
             const auto data = load(dest);
             const std::string header = spr
-                ? "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,EAuth,AdmRole,UssPrh\r\n"
+                ? "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,EAuth,AdmRole,UssPrh,RoleGuids,LanguageId,"
                 : "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,RoleGuids,LanguageId,";
             check(data.rfind("\xef\xbb\xbf" + header, 0) == 0, "sample Users CSV header");
+            check(data.size() == unpacked(out), "sample Users CSV matches its advertised size");
             for (const auto needle : needles)
                 check(data.find(needle) != std::string::npos, "sample Users CSV column and decoded DATA");
             return;
@@ -1110,9 +1111,13 @@ void timestamp_integration_cases(const Api& api, const fs::path& base) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        check(argc == 2 || argc == 4 || argc == 5, "WCX DLL path and optionally two or three sample paths required");
+        const bool users_spr_only = argc == 4 && std::wstring_view(argv[2]) == L"--users-spr";
+        check(argc == 2 || argc == 4 || argc == 5,
+              "WCX DLL path and optionally two or three sample paths, or --users-spr <sample>, required");
         const Api api(argv[1]);
-        if (argc >= 4) {
+        if (users_spr_only) {
+            real_users_csv(api, argv[3], true, {});
+        } else if (argc >= 4) {
             real_count(api, argv[2], 3042, false, true);
             real_users_csv(api, argv[2], false, {",2025-12-25 07:08:51,3,1,\"{91a77aa4-"});
             real_masked_sample(api, argv[2]);
@@ -1121,7 +1126,7 @@ int wmain(int argc, wchar_t** argv) {
             if (argc == 5) {
                 real_count(api, argv[4], 78987, true, true);
                 real_users_csv(api, argv[4], true,
-                               {",2026-01-15 09:55:02,123,1,\"{6e3ee1de-", ",1,,4294967296\r\n"});
+                               {",2026-01-15 09:55:02,123,1,\"{6e3ee1de-", ",1,,4294967296,"});
             }
         } else {
             fixture::TempDir root;

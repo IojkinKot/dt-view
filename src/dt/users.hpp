@@ -24,7 +24,7 @@ struct UserRow {
 std::vector<UserRow> read_users(Reader& reader, FolderBoundary boundary,
                                 const std::function<void()>& checkpoint = {},
                                 std::optional<std::string>* brace_dump = nullptr);
-// UTF-8 CSV with BOM. Users appends the identified fields from Data to the
-// original columns. UsersSpr retains its original EAuth,AdmRole,UssPrh suffix.
+// UTF-8 CSV with BOM. Both exports append the identified fields from Data to
+// the original columns, including EAuth,AdmRole,UssPrh for UsersSpr.
 std::string users_csv(const std::vector<UserRow>& rows, bool users_spr = false);
 }

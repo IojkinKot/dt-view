@@ -83,6 +83,11 @@ void accepts_users_and_users_spr(const std::filesystem::path& file) {
           "Users boundary and rows are accepted");
 }
 
+constexpr char data_columns[] =
+    ",RoleGuids,LanguageId,Auth1C,AuthOs,PasswordHash13,PasswordHash14,LaunchMode,AuthOpenId,"
+    "DangerousActionProtection,AuthOpenIdConnect,PasswordRecoveryForbidden,Email,AuthAccessToken,"
+    "PasswordHash32,AuthQrCode,AuthEmail,AssignmentRequirementKey,AuthAllowed,AuthAllowedFrom,AuthAllowedUntil\r\n";
+
 void serializes_csv(const std::filesystem::path&) {
     UserRow row;
     row.id = u"5D4D0C6B-E806-11F1-A2E0-4CCC6AFDEC91";
@@ -92,10 +97,7 @@ void serializes_csv(const std::filesystem::path&) {
     row.roles_id = 3;
     row.show = true;
     row.data = "{a,b\r\n\"x\"}";
-    const std::string header = "\xEF\xBB\xBF" "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,"
-        "RoleGuids,LanguageId,Auth1C,AuthOs,PasswordHash13,PasswordHash14,LaunchMode,AuthOpenId,"
-        "DangerousActionProtection,AuthOpenIdConnect,PasswordRecoveryForbidden,Email,AuthAccessToken,"
-        "PasswordHash32,AuthQrCode,AuthEmail,AssignmentRequirementKey,AuthAllowed,AuthAllowedFrom,AuthAllowedUntil\r\n";
+    const auto header = std::string("\xEF\xBB\xBF" "Id,Name,Descr,OsName,Changed,RolesId,Show,Data") + data_columns;
     const auto empty_more = std::string(20, ',') + "\r\n";
     const std::string expected = header +
         "5D4D0C6B-E806-11F1-A2E0-4CCC6AFDEC91,Администратор"
@@ -115,17 +117,21 @@ void serializes_csv(const std::filesystem::path&) {
 }
 
 void serializes_spr_csv(const std::filesystem::path&) {
-    const std::vector<UserRow> rows{UserRow{u"ID"}};
-    check(users_csv(rows, true) == "\xEF\xBB\xBF"
-          "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,EAuth,AdmRole,UssPrh\r\n" "ID,,,,,,,,,,\r\n",
-          "UsersSpr csv adds the three extra empty columns");
+    const auto header = std::string("\xEF\xBB\xBF"
+        "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,EAuth,AdmRole,UssPrh") + data_columns;
+    check(users_csv({UserRow{u"ID"}}, true) == header + "ID" + std::string(30, ',') + "\r\n",
+          "UsersSpr appends DATA columns after UssPrh even when DATA is absent");
+
     UserRow spr;
     spr.id = u"ID";
     spr.eauth = false;
     spr.adm_role = true;
     spr.uss_prh = 4294967296;
-    check(users_csv({spr}, true).find(",0,1,4294967296\r\n") != std::string::npos,
-          "UsersSpr booleans and USSPRH are written as 0/1 and a number");
+    spr.data = "{11111111-1111-1111-1111-111111111111,\"Data name\",\"\",\"Desc\",0,{0},0,1,0,,1,0,\"hash-a\",\"hash-b\"}";
+    check(users_csv({spr}, true) == header +
+          "ID,,,,,,,\"{11111111-1111-1111-1111-111111111111,\"\"Data name\"\",\"\"\"\",\"\"Desc\"\",0,{0},0,1,0,,1,0,\"\"hash-a\"\",\"\"hash-b\"\"}\""
+          ",0,1,4294967296,,,1,1,hash-a,hash-b" + std::string(14, ',') + "\r\n",
+          "UsersSpr keeps table fields and raw Data before the projected values");
 }
 
 void rejects_malformed_section(const std::filesystem::path& file) {
