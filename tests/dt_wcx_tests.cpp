@@ -259,6 +259,8 @@ void cases(const Api& api, const fs::path& base) {
         list.skip();
         check(std::wstring_view(list.header().FileName) == L"CompatibilityMode", "virtual compatibility file follows raw records");
         list.skip();
+        check(std::wstring_view(list.header().FileName) == L"Users", "empty Users section exposes its dump");
+        list.skip();
         tHeaderDataExW end{};
         check(api.read(list.handle, &end) == E_END_ARCHIVE, "end of catalog");
     }
@@ -512,7 +514,7 @@ void virtual_users_cases(const Api& api, const std::filesystem::path& base) {
         check(load(staged) == expected, "Users.csv bytes match users_csv exactly");
     }
     build({});
-    check(!list().count(L"Users.csv"), "empty Users section yields no CSV");
+    check(list().count(L"Users") && !list().count(L"Users.csv"), "empty Users section yields a dump but no CSV");
     {
         auto tokens = prefix();
         cas_folder(tokens, "Config", {{"root", {'x'}}, {"version", cf_version(true)}, {"versions", {'y'}}});
@@ -521,7 +523,7 @@ void virtual_users_cases(const Api& api, const std::filesystem::path& base) {
         const auto names = list();
         check(names.count(L"Config") && names.at(L"Config").second && names.count(L"Config.cf") &&
               !names.at(L"Config.cf").second, "broken Users keeps raw Config and Config.cf");
-        check(!names.count(L"Users.csv"), "broken Users yields no CSV");
+        check(!names.count(L"Users.csv") && !names.count(L"Users"), "broken Users yields neither export");
     }
     {
         auto tokens = prefix();
@@ -583,6 +585,8 @@ void legacy_cases(const Api& api, const fs::path& base) {
     check(read(h, &dir) == 0 && std::string_view(dir.FileName) == "CompatibilityMode" && dir.UnpSize == 3,
           "ANSI classic header for the virtual compatibility file");
     check(process(h, PK_SKIP, nullptr, nullptr) == 0, "ANSI skip virtual compatibility file");
+    check(read(h, &dir) == 0 && std::string_view(dir.FileName) == "Users", "ANSI sees the empty section dump");
+    check(process(h, PK_SKIP, nullptr, nullptr) == 0, "ANSI skip virtual Users file");
     check(read(h, &dir) == E_END_ARCHIVE, "ANSI end of catalog");
 }
 void legacy_catalog_size_limit() {
@@ -616,7 +620,7 @@ void real_count(const Api& api, const fs::path& path, std::size_t expected, bool
             else if (name == L"ConfigSave.cf") saved = unpacked(out) > 0;
             else if (name == L"Users.csv" || name == L"UsersSpr.csv") users = unpacked(out) > 0;
             else if (name == L"CompatibilityMode") compatibility = unpacked(out) > 0;
-            else ++raw;
+            else if (name != L"Users" && name != L"UsersSpr" && name != L"Params\\users.usr.csv") ++raw;
         }
         list.skip();
     }
@@ -793,6 +797,93 @@ void masked_entry_cases(const Api& api, const fs::path& base) {
               "masked test does not write");
     }
 }
+void user_export_cases(const Api& api, const fs::path& base) {
+    using namespace fixture;
+    const auto sample = base / L"user-exports.dt";
+    const std::string usr_row = "{11111111-1111-1111-1111-111111111111,\"File user\",\"\",\"\",0,{0},0,1,1,,0,0,\"file-hash1\",\"file-hash2\"}";
+    const std::string table_row = "{22222222-2222-2222-2222-222222222222,\"Table user\",\"\",\"\",0,{0},0,0,1,,0,0,\"table-hash1\",\"table-hash2\"}";
+    const auto mask = [](const std::string& text) { return xor_masked(Bytes(text.begin(), text.end()), {42, 127, 19}); };
+    const std::string usr_text = "\xef\xbb\xbf{1," + usr_row + ",1,1}";
+    const auto usr = mask(usr_text);
+    const auto table = mask("\xef\xbb\xbf" + table_row);
+    const auto build = [&](bool spr, const Bytes& contents, std::string shadow = {}, bool root_shadow = false) {
+        auto tokens = prefix();
+        Records params;
+        if (!contents.empty()) params.push_back({"users.usr", contents});
+        if (!shadow.empty()) params.push_back({std::move(shadow), {'x'}});
+        if (!params.empty()) cas_folder(tokens, "Params", params);
+        if (root_shadow) cas_folder(tokens, "uSeRs", {{"original", {'x'}}});
+        if (params.empty() && !root_shadow) cas_folder(tokens, "Files", {{"x", {'x'}}});
+        byte_value(tokens, 0xfa, spr ? "UsersSpr" : "Users");
+        tokens.push_back(0xc1);
+        user_row(tokens, true, ext_guid2, u"Table user", u"", {reinterpret_cast<const char*>(table.data()), table.size()});
+        tokens.insert(tokens.end(), {0x20,0x20});
+        save(sample, fixture::dt(tokens));
+    };
+    const auto list = [&] {
+        Archive run(api, sample, PK_OM_LIST);
+        std::map<std::wstring, tHeaderDataExW> names;
+        tHeaderDataExW h{};
+        int status;
+        while ((status = api.read(run.handle, &h)) == 0) {
+            check(names.emplace(h.FileName, h).second, "no duplicate members");
+            run.skip();
+        }
+        check(status == E_END_ARCHIVE, "user exports catalog ends normally");
+        return names;
+    };
+    const auto process = [&](std::wstring_view wanted, int action, std::size_t expected_size, bool transformed_raw = false) {
+        Archive run(api, sample, PK_OM_EXTRACT);
+        for (;;) {
+            const auto h = run.header();
+            if (h.FileName != wanted) { run.skip(); continue; }
+            check(unpacked(h) == expected_size, "list and extraction report the same virtual size");
+            const auto dest = base / ("user-output-" + std::to_string(action) + ".txt");
+            auto path = dest.wstring();
+            check(run.process(action, nullptr, path.data()) == 0, "process user export");
+            if (action == PK_TEST) {
+                check(!fs::exists(dest), "PK_TEST does not write the export");
+                return std::string{};
+            }
+            auto bytes = load(dest);
+            check(transformed_raw || bytes.size() == expected_size, "virtual output matches advertised length");
+            return bytes;
+        }
+    };
+    for (const bool spr : {false, true}) {
+        build(spr, usr);
+        const auto files = list();
+        const auto raw = spr ? L"UsersSpr" : L"Users";
+        const auto csv = spr ? L"UsersSpr.csv" : L"Users.csv";
+        check(files.count(raw) && files.count(csv) && files.count(L"Params\\users.usr.csv"), "all user exports are listed");
+        const auto user_dump = process(raw, PK_EXTRACT, static_cast<std::size_t>(unpacked(files.at(raw))));
+        check(user_dump.find(",1,{0," + table_row + "}") != std::string::npos, "dump uses decoded DATA as an unquoted group");
+        const auto table_csv = process(csv, PK_EXTRACT, static_cast<std::size_t>(unpacked(files.at(csv))));
+        check(table_csv.find("Table user") != std::string::npos && table_csv.find("File user") == std::string::npos &&
+              table_csv.find(spr ? ",Data,EAuth,AdmRole,UssPrh\r\n" : ",Data,RoleGuids,LanguageId,") != std::string::npos &&
+              (spr || table_csv.find(",table-hash1,table-hash2,") != std::string::npos), "table CSV remains independent from .usr");
+        const auto n = static_cast<std::size_t>(unpacked(files.at(L"Params\\users.usr.csv")));
+        const auto usr_csv = process(L"Params\\users.usr.csv", PK_EXTRACT, n);
+        check(usr_csv.find("File user") != std::string::npos && usr_csv.find("Table user") == std::string::npos &&
+              usr_csv.find(",file-hash1,file-hash2,") != std::string::npos && usr_csv.find("\"\"file-hash1\"\"") != std::string::npos,
+              ".usr CSV has its own row, raw Data and separate hashes");
+        process(L"Params\\users.usr.csv", PK_TEST, n);
+        check(process(L"Params\\users.usr", PK_EXTRACT, usr.size(), true) == usr_text, "original .usr extraction is unchanged");
+    }
+    for (const auto& contents : {Bytes{}, Bytes{'x'}, Bytes(1024 * 1024 + 1, 0)}) {
+        build(false, contents);
+        const auto files = list();
+        check(!files.count(L"Params\\users.usr.csv") && files.count(L"Users.csv") && files.count(L"Users") &&
+              (contents.empty() || files.count(L"Params\\users.usr")), "optional .usr failure does not hide other entries");
+    }
+    for (const auto shadow : {"USERS.USR.CSV", "USERS.USR.CSV/child"}) {
+        build(false, usr, shadow, true);
+        const auto files = list();
+        check(!files.count(L"Params\\users.usr.csv") && files.count(L"Params\\USERS.USR.CSV") &&
+              !files.count(L"Users") && files.count(L"uSeRs\\original") && files.count(L"Users.csv"),
+              "existing files and directories win case-insensitive collisions independently");
+    }
+}
 void real_users_csv(const Api& api, const fs::path& path, bool spr, const std::vector<std::string_view>& needles) {
     fixture::TempDir dir;
     const auto dest = dir.path / L"users.csv";
@@ -808,7 +899,7 @@ void real_users_csv(const Api& api, const fs::path& path, bool spr, const std::v
             const auto data = load(dest);
             const std::string header = spr
                 ? "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,EAuth,AdmRole,UssPrh\r\n"
-                : "Id,Name,Descr,OsName,Changed,RolesId,Show,Data\r\n";
+                : "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,RoleGuids,LanguageId,";
             check(data.rfind("\xef\xbb\xbf" + header, 0) == 0, "sample Users CSV header");
             for (const auto needle : needles)
                 check(data.find(needle) != std::string::npos, "sample Users CSV column and decoded DATA");
@@ -1039,6 +1130,7 @@ int wmain(int argc, wchar_t** argv) {
             std::filesystem::copy_file(argv[1], sandbox_dll, ec);
             check(!ec, "copy WCX DLL into test sandbox");
             const Api sandbox(sandbox_dll.c_str());
+            user_export_cases(sandbox, root.path);
             compatibility_mode_cases(sandbox, root.path);
             cases(sandbox, root.path);
             compressed_entry_cases(sandbox, root.path);

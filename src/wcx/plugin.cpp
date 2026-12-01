@@ -4,6 +4,7 @@
 #include "dt/inflate.hpp"
 #include "dt/xor_mask.hpp"
 #include "dt/users.hpp"
+#include "dt/user_record.hpp"
 #include "windows/storage.hpp"
 #include "wcx/settings.hpp"
 #include <algorithm>
@@ -76,12 +77,18 @@ struct ArchiveLock {
     ~ArchiveLock() { CloseHandle(handle); }
     ArchiveLock(const ArchiveLock&) = delete;
 };
+int compare_paths(std::wstring_view a, std::wstring_view b) noexcept {
+    return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE);
+}
 struct OrdinalLess {
-    bool operator()(std::wstring_view a, std::wstring_view b) const noexcept {
-        return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
-    }
+    bool operator()(std::wstring_view a, std::wstring_view b) const noexcept { return compare_paths(a, b) == CSTR_LESS_THAN; }
 };
 using RootNames = std::set<std::wstring, OrdinalLess>;
+bool ascii_iequal(std::u16string_view a, std::u16string_view lowercase) {
+    return std::equal(a.begin(), a.end(), lowercase.begin(), lowercase.end(), [](char16_t left, char16_t right) {
+        return (left >= u'A' && left <= u'Z' ? left + u'a' - u'A' : left) == right;
+    });
+}
 std::optional<std::wstring> extension_name(const dt::ExtensionRow& row, bool saved, const RootNames& roots) {
     const std::wstring stem(row.name.begin(), row.name.end()), id(row.id.begin(), row.id.end());
     const auto* suffix = saved ? L"Save.cfe" : L".cfe";
@@ -155,11 +162,28 @@ struct Context {
         dt::CasCollector cas;
         dt::FolderBoundary boundary{};
         std::int64_t compatibility_mode{};
+        std::optional<std::size_t> usr_index;
+        std::string usr_payload;
         const auto files = dt::scan_folders(reader, sink, {
-            [&](const dt::Entry& entry, auto i) { return cas.begin(entry, i); }, [&] { cas.end(); }
+            [&](const dt::Entry& entry, std::size_t i) -> dt::Sink {
+                if (!usr_index && entry.size && entry.size <= dt::max_users_usr_bytes &&
+                    ascii_iequal(entry.group, u"params") && ascii_iequal(entry.name, u"users.usr")) {
+                    usr_index = i;
+                    usr_payload.reserve(static_cast<std::size_t>(entry.size));
+                    return [&](const auto* bytes, auto count) {
+                        usr_payload.append(reinterpret_cast<const char*>(bytes), count);
+                    };
+                }
+                return cas.begin(entry, i);
+            }, [&] { cas.end(); }
         }, &boundary, &compatibility_mode);
         check_scan_cancel();
         auto names = dtwin::member_paths(files);
+        std::wstring usr_csv_name;
+        if (usr_index) {
+            const auto& original = names[*usr_index];
+            usr_csv_name = original.substr(0, original.find(L'\\') + 1) + L"users.usr.csv";
+        }
         const bool show_config = show_config_folders();
         std::vector<Item> catalog;
         std::set<std::wstring> directories;
@@ -177,10 +201,17 @@ struct Context {
         }
         RootNames roots;
         for (const auto& item : catalog) if (item.path.find(L'\\') == item.path.npos) roots.insert(item.path);
-        if (roots.insert(L"CompatibilityMode").second) {
-            auto text = std::to_string(compatibility_mode) + "\r\n";
-            catalog.push_back({L"CompatibilityMode", false, 0, static_cast<std::uint64_t>(text.size()),
-                               std::nullopt, false, std::move(text), archive_time});
+        const auto add_text = [&](std::wstring name, std::string text, std::uint32_t file_time) {
+            catalog.push_back({std::move(name), false, 0, static_cast<std::uint64_t>(text.size()),
+                               std::nullopt, false, std::move(text), file_time});
+        };
+        if (roots.insert(L"CompatibilityMode").second)
+            add_text(L"CompatibilityMode", std::to_string(compatibility_mode) + "\r\n", archive_time);
+        if (usr_index && std::none_of(catalog.begin(), catalog.end(), [&](const Item& item) {
+                return compare_paths(item.path, usr_csv_name) == CSTR_EQUAL;
+            })) {
+            if (auto csv = dt::users_usr_csv(usr_payload))
+                add_text(std::move(usr_csv_name), std::move(*csv), dos_from_dt(files[*usr_index].modified));
         }
         const auto add_plan = [&](std::wstring name, dt::CfPlan plan, bool cfe = false) {
             roots.insert(name);
@@ -195,18 +226,18 @@ struct Context {
                 if (auto plan = dt::plan_cf(files, *selected)) add_plan(std::move(name), std::move(*plan));
             }
         }
-        std::vector<dt::UserRow> users;
-        try { users = dt::read_users(reader, boundary, [this] { check_scan_cancel(); }); }
-        catch (const dt::Error&) { /* Malformed Users: no CSV; the tail after it is also hidden. */ }
-        if (!users.empty()) {
-            std::wstring name = boundary == dt::FolderBoundary::users_spr ? L"UsersSpr.csv" : L"Users.csv";
-            if (roots.count(name) == 0) {
-                auto csv = dt::users_csv(users, boundary == dt::FolderBoundary::users_spr);
-                roots.insert(name);
-                catalog.push_back({std::move(name), false, 0, static_cast<std::uint64_t>(csv.size()), std::nullopt, false,
-                                   std::move(csv), archive_time});
-            }
-        }
+        const bool spr = boundary == dt::FolderBoundary::users_spr;
+        const std::wstring dump_name = spr ? L"UsersSpr" : L"Users";
+        std::optional<std::string> brace_dump;
+        try {
+            auto users = dt::read_users(reader, boundary, [this] { check_scan_cancel(); },
+                                        roots.count(dump_name) ? nullptr : &brace_dump);
+            if (brace_dump && roots.insert(dump_name).second)
+                add_text(dump_name, std::move(*brace_dump), archive_time);
+            const std::wstring csv_name = spr ? L"UsersSpr.csv" : L"Users.csv";
+            if (!users.empty() && roots.insert(csv_name).second)
+                add_text(csv_name, dt::users_csv(users, spr), archive_time);
+        } catch (const dt::Error&) { /* Malformed Users: no exports; the tail after it is also hidden. */ }
         std::vector<dt::ExtensionRow> extensions;
         if (std::any_of(files.begin(), files.end(), [](const auto& e) { return e.group == u"ConfigCAS"; })) {
             try { extensions = dt::read_extension_registry(reader, boundary, [this] { check_scan_cancel(); }); }

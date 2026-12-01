@@ -9,7 +9,8 @@ using namespace dt;
 constexpr std::int64_t sample_changed = 639022433310000;  // 2025-12-25 07:08:51.
 
 std::vector<UserRow> read_users_section(const std::filesystem::path& file, const Bytes& tail,
-                                        FolderBoundary* out_boundary = nullptr) {
+                                        FolderBoundary* out_boundary = nullptr,
+                                        std::optional<std::string>* dump = nullptr, bool check_next = false) {
     auto bytes = prefix();
     cas_folder(bytes, "Config", {{"root", {'x'}}});
     bytes.insert(bytes.end(), tail.begin(), tail.end());
@@ -19,7 +20,17 @@ std::vector<UserRow> read_users_section(const std::filesystem::path& file, const
     const auto entries = dt::scan_folders(reader, {}, {}, &boundary);
     check(entries.size() == 1, "Folder output stops before Users");
     if (out_boundary) *out_boundary = boundary;
-    return dt::read_users(reader, boundary);
+    auto rows = dt::read_users(reader, boundary, {}, dump);
+    if (check_next) {
+        const auto token = reader.next();
+        std::string name;
+        check(token && (token->flags | token->opcode) == 0xfa, "reader stays at next section header");
+        reader.read_blob(std::get<BlobLength>(token->value).bytes, [&](const auto* data, auto n) {
+            name.append(reinterpret_cast<const char*>(data), n);
+        });
+        check(name == "PasswordPolicies", "next section name is unchanged");
+    }
+    return rows;
 }
 
 Bytes masked(std::string_view text, std::initializer_list<std::uint8_t> mask) {
@@ -81,16 +92,26 @@ void serializes_csv(const std::filesystem::path&) {
     row.roles_id = 3;
     row.show = true;
     row.data = "{a,b\r\n\"x\"}";
-    const std::string expected = "\xEF\xBB\xBF" "Id,Name,Descr,OsName,Changed,RolesId,Show,Data\r\n"
-        "5D4D0C6B-E806-11F1-A2E0-4CCC6AFDEC91,"
-        "\xD0\x90\xD0\xB4\xD0\xBC\xD0\xB8\xD0\xBD\xD0\xB8\xD1\x81\xD1\x82\xD1\x80\xD0\xB0\xD1\x82\xD0\xBE\xD1\x80"
-        ",,WIN10,2025-12-25 07:08:51,3,1,\"{a,b\r\n\"\"x\"\"}\"\r\n";
-    check(users_csv({row}) == expected, "csv bom, full users header and decoded values");
+    const std::string header = "\xEF\xBB\xBF" "Id,Name,Descr,OsName,Changed,RolesId,Show,Data,"
+        "RoleGuids,LanguageId,Auth1C,AuthOs,PasswordHash13,PasswordHash14,LaunchMode,AuthOpenId,"
+        "DangerousActionProtection,AuthOpenIdConnect,PasswordRecoveryForbidden,Email,AuthAccessToken,"
+        "PasswordHash32,AuthQrCode,AuthEmail,AssignmentRequirementKey,AuthAllowed,AuthAllowedFrom,AuthAllowedUntil\r\n";
+    const auto empty_more = std::string(20, ',') + "\r\n";
+    const std::string expected = header +
+        "5D4D0C6B-E806-11F1-A2E0-4CCC6AFDEC91,Администратор"
+        ",,WIN10,2025-12-25 07:08:51,3,1,\"{a,b\r\n\"\"x\"\"}\"" + empty_more;
+    check(users_csv({row}) == expected, "csv keeps invalid Data and appends the full empty projection");
 
     const std::vector<UserRow> escaping{UserRow{u"ID", u"a,b\"c", u"x\ny"}};
-    check(users_csv(escaping) == "\xEF\xBB\xBF" "Id,Name,Descr,OsName,Changed,RolesId,Show,Data\r\n"
-          "ID,\"a,b\"\"c\",\"x\ny\",,,,,\r\n",
+    check(users_csv(escaping) == header + "ID,\"a,b\"\"c\",\"x\ny\",,,,," + empty_more,
           "csv quotes fields containing comma, quote or newline");
+
+    row.name = u"Table name";
+    row.data = "{11111111-1111-1111-1111-111111111111,\"Data name\",\"\",\"Desc\",0,{0},0,1,0,,1,0,\"hash-a\",\"hash-b\"}";
+    const auto projected = users_csv({row});
+    check(projected.find(",Table name,,WIN10,2025-12-25 07:08:51,3,1,") != std::string::npos &&
+          projected.find(",,,1,1,hash-a,hash-b,") != std::string::npos,
+          "table values and projected DATA fields have independent sources");
 }
 
 void serializes_spr_csv(const std::filesystem::path&) {
@@ -200,6 +221,95 @@ void decodes_masked_data(const std::filesystem::path& file) {
           "XOR-masked DATA is decoded and its UTF-8 BOM is stripped");
 }
 
+Bytes dump_fixture(std::string_view section) {
+    Bytes tail;
+    byte_value(tail, 0xfa, section);
+    tail.insert(tail.end(), {0xc1, 0xc2, 0x95});
+    tail.insert(tail.end(), ext_guid1.begin(), ext_guid1.end());
+    tail.push_back(0x82); byte_value(tail, 0x9a, "Test");
+    tail.push_back(0x82); text16(tail, u"A\"B");
+    tail.insert(tail.end(), {0x81, 0x82, 0x91}); le(tail, 639317123560000, 8);
+    tail.insert(tail.end(), {0x82,0x82,0x82,0x81,0x82});  // RolesId=1, Show=0, DATA present.
+    return tail;
+}
+
+void dumps_users_tokens(const std::filesystem::path& file) {
+    auto tail = dump_fixture("Users");
+    const auto data = masked("\xef\xbb\xbf{11111111-1111-1111-1111-111111111111,\"Test\"}", {7, 17});
+    const std::string_view bytes(reinterpret_cast<const char*>(data.data()), data.size());
+    tail.push_back(0xc1);
+    byte_value(tail, 0x9a, bytes.substr(0, 9));
+    byte_value(tail, 0x9a, bytes.substr(9));
+    tail.insert(tail.end(), {0x20,0x20,0x20});
+    std::optional<std::string> dump;
+    read_users_section(file, tail, nullptr, &dump);
+    check(dump == "\xef\xbb\xbf{\"Users\",{0,{1,5D4D0C6B-E806-11F1-A2E0-4CCC6AFDEC91,1,\"Test\",1,\"A\"\"B\",0,"
+          "1,639317123560000,1,1,1,0,1,{0,{11111111-1111-1111-1111-111111111111,\"Test\"}}}}}\r\n",
+          "literal section framing and decoded nested DATA");
+
+    tail = dump_fixture("Users");
+    byte_value(tail, 0x9a, bytes);
+    tail.insert(tail.end(), {0x20,0x20});
+    read_users_section(file, tail, nullptr, &dump);
+    check(dump && dump->find(",1,{11111111-1111-1111-1111-111111111111,\"Test\"}}}}\r\n") != std::string::npos,
+          "direct DATA blob keeps its framing and expands in place");
+
+    tail.pop_back();
+    bool corrupt = false;
+    try { read_users_section(file, tail, nullptr, &dump); }
+    catch (const dt::Error&) { corrupt = true; }
+    check(corrupt && !dump, "truncated section does not publish an incomplete or stale dump");
+}
+
+void dumps_users_spr_compound_close(const std::filesystem::path& file) {
+    auto tail = dump_fixture("UsersSpr");
+    tail.push_back(0xc1);
+    byte_value(tail, 0x9a, "wide-blob");
+    tail.insert(tail.end(), {0xa2,0x82,0x82,0x81,0x91}); le(tail, 4294967296ULL, 8);
+    tail.insert(tail.end(), {0x20,0x20});
+    byte_value(tail, 0xfa, "PasswordPolicies");
+    std::optional<std::string> dump;
+    const auto rows = read_users_section(file, tail, nullptr, &dump, true);
+    check(rows.size() == 1 && rows[0].uss_prh == 4294967296LL && dump &&
+          dump->rfind("\xef\xbb\xbf{\"UsersSpr\",{0,", 0) == 0 &&
+          dump->find("1,{0,776964652D626C6F62},1,1,1,0,4294967296}}}\r\n") != std::string::npos,
+          "compound close, binary payload and unmarked numeric token retain their exact order");
+}
+
+void dumps_decoded_data_after_inner_marker(const std::filesystem::path& file) {
+    auto tail = dump_fixture("UsersSpr");
+    const auto data = masked("\xef\xbb\xbf{11111111-1111-1111-1111-111111111111,\"Test\"}", {7, 17});
+    const std::string_view bytes(reinterpret_cast<const char*>(data.data()), data.size());
+    tail.insert(tail.end(), {0xc1,0x82});  // A scalar marker precedes the payload in the same container.
+    byte_value(tail, 0x9a, bytes.substr(0, 9));
+    byte_value(tail, 0x9a, bytes.substr(9));
+    tail.insert(tail.end(), {0xa2,0x82,0x82,0x81,0x91}); le(tail, 4294967296ULL, 8);
+    tail.insert(tail.end(), {0x20,0x20});
+    std::optional<std::string> dump;
+    const auto rows = read_users_section(file, tail, nullptr, &dump);
+    check(rows.size() == 1 && rows[0].data == "{11111111-1111-1111-1111-111111111111,\"Test\"}" && dump &&
+          dump->find("1,{0,1,{11111111-1111-1111-1111-111111111111,\"Test\"}},1,1,1,0,4294967296") != std::string::npos,
+          "DATA decoding retains the inner marker and compound close");
+}
+
+void dumps_empty_and_bounds_optional_output(const std::filesystem::path& file) {
+    Bytes tail;
+    users_section(tail, "Users", {});
+    std::optional<std::string> dump;
+    check(read_users_section(file, tail, nullptr, &dump).empty() && dump == "\xef\xbb\xbf{\"Users\",{0}}\r\n",
+          "an empty section still has a brace dump");
+
+    tail = dump_fixture("UsersSpr");
+    tail.back() = 0x81;  // Null DATA.
+    tail.insert(tail.end(), {0x81,0x81,0x81,0x9c});
+    constexpr std::size_t extra = 33 * 1024 * 1024;
+    le(tail, extra, 8);
+    tail.insert(tail.end(), extra, 0x5a);  // An opaque trailing field that renders as >64 MiB of hex.
+    tail.insert(tail.end(), {0x20,0x20});
+    check(read_users_section(file, tail, nullptr, &dump).size() == 1 && !dump,
+          "overflow suppresses the optional dump, not the table row");
+}
+
 void reads_byte_string_names(const std::filesystem::path& file) {
     Bytes tail;
     byte_value(tail, 0xfa, "Users");
@@ -249,6 +359,10 @@ int wmain() {
         reads_wide_spr_rows(path);
         reads_direct_uss_prh(path);
         decodes_masked_data(path);
+        dumps_users_tokens(path);
+        dumps_users_spr_compound_close(path);
+        dumps_decoded_data_after_inner_marker(path);
+        dumps_empty_and_bounds_optional_output(path);
         reads_byte_string_names(path);
         rejects_huge_name_blob(path);
         return 0;

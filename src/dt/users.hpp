@@ -19,10 +19,12 @@ struct UserRow {
 };
 // Reads the Users/UsersSpr section body (the reader is positioned there by
 // scan_folders) and leaves the reader at the next FA section header. Throws
-// dt::Error on malformed structure or when a limit is exceeded.
+// dt::Error on malformed structure or when a limit is exceeded. A requested
+// brace dump is published only on success and if it fits the output budget.
 std::vector<UserRow> read_users(Reader& reader, FolderBoundary boundary,
-                                const std::function<void()>& checkpoint = {});
-// Serializes rows to a UTF-8 CSV string with BOM. A Users section writes
-// Id,Name,Descr,OsName,Changed,RolesId,Show,Data; UsersSpr adds EAuth,AdmRole,UssPrh.
+                                const std::function<void()>& checkpoint = {},
+                                std::optional<std::string>* brace_dump = nullptr);
+// UTF-8 CSV with BOM. Users appends the identified fields from Data to the
+// original columns. UsersSpr retains its original EAuth,AdmRole,UssPrh suffix.
 std::string users_csv(const std::vector<UserRow>& rows, bool users_spr = false);
 }

@@ -1,4 +1,5 @@
 #include "dt/users.hpp"
+#include "dt/user_record.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -17,9 +18,77 @@ constexpr std::size_t max_rows = 100000, max_depth = 96;
 unsigned tag(const Token& token) noexcept { return token.flags | token.opcode; }
 [[noreturn]] void corrupt(const char* why) { throw Error(Fault::corrupt, why); }
 [[noreturn]] void limit(const char* why) { throw Error(Fault::limit, why); }
-Token take(Reader& reader) {
-    auto value = reader.next();
+std::u16string guid_text(const Token& token);
+std::string utf8(const std::u16string& text);
+
+class BraceDump {
+public:
+    static constexpr std::size_t max_bytes = 64 * 1024 * 1024;
+    explicit BraceDump(bool enabled, std::size_t budget = max_bytes) : enabled_(enabled), budget_(budget) {}
+    explicit operator bool() const noexcept { return enabled_; }
+    std::size_t remaining() const noexcept { return budget_ - out.size(); }
+    std::string_view text() const noexcept { return out; }
+    void append(std::string_view text) {
+        if (allow(text.size())) out += text;
+    }
+    void quoted(std::string_view text) {
+        append("\"");
+        for (const auto c : text) {
+            if (!enabled_) break;
+            if (c == '"') append("\"");
+            append(std::string_view(&c, 1));
+        }
+        append("\"");
+    }
+    void hex(std::string_view bytes) {
+        if (!enabled_) return;
+        if (bytes.size() > remaining() / 2) { disable(); return; }
+        static constexpr char digits[] = "0123456789ABCDEF";
+        const auto start = out.size();
+        out.resize(start + bytes.size() * 2);
+        auto at = start;
+        for (const unsigned char c : bytes) {
+            out[at++] = digits[c >> 4];
+            out[at++] = digits[c & 15];
+        }
+    }
+    void token(const Token& token) {
+        if (!enabled_) return;
+        if (token.flags & 0x20) append("}");
+        if (token.flags & 0x80) append(",");
+        if (token.flags & 0x40) append("{");
+        if (const auto* n = std::get_if<std::int64_t>(&token.value)) append(std::to_string(*n));
+        else if (const auto* text = std::get_if<std::u16string>(&token.value)) quoted(utf8(*text));
+        else if (std::holds_alternative<std::array<std::uint8_t, 16>>(token.value)) append(utf8(guid_text(token)));
+        // A byte string's token carries the length; its consumer renders its value.
+    }
+    void append_dump(const BraceDump& other) {
+        if (other) append(other.out);
+        else disable();
+    }
+    void finish(std::optional<std::string>& sink) {
+        append("}\r\n");
+        if (enabled_) sink = std::move(out);
+    }
+private:
+    bool enabled_;
+    std::size_t budget_;
+    std::string out;
+    void disable() { enabled_ = false; std::string{}.swap(out); }
+    bool allow(std::size_t n) {
+        if (enabled_ && n > remaining()) disable();
+        return enabled_;
+    }
+};
+
+struct UserScan {
+    Reader& source;
+    BraceDump& dump;
+};
+Token take(UserScan& reader, bool render = true) {
+    auto value = reader.source.next();
     if (!value) corrupt("truncated Users section");
+    if (render) reader.dump.token(*value);
     return std::move(*value);
 }
 void expect(const Token& token, unsigned wanted) {
@@ -88,16 +157,22 @@ std::u16string timestamp_text(std::optional<std::int64_t> ticks) {
     return text;
 }
 
-std::u16string string_value(Reader& reader, const Token& value) {
+std::u16string string_value(UserScan& reader, const Token& value) {
     if (const auto* text = std::get_if<std::u16string>(&value.value)) return *text;
     if (tag(value) == 0x81) return {};
     if (const auto* blob = std::get_if<BlobLength>(&value.value)) {
         if (blob->bytes > max_string_bytes) limit("Users string byte field too large");
         std::string bytes;
         bytes.reserve(static_cast<std::size_t>(blob->bytes));
-        reader.read_blob(blob->bytes, [&](const auto* p, auto n) {
+        reader.source.read_blob(blob->bytes, [&](const auto* p, auto n) {
             bytes.append(reinterpret_cast<const char*>(p), n);
         });
+        if (reader.dump) {
+            if (bytes.empty() || (bytes.find('\0') == bytes.npos && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                    bytes.data(), static_cast<int>(bytes.size()), nullptr, 0) > 0))
+                reader.dump.quoted(bytes);
+            else reader.dump.hex(bytes);
+        }
         return utf8_to_u16(bytes);
     }
     corrupt("unexpected Users string field value");
@@ -147,36 +222,70 @@ std::string decode_data(const std::string& raw) {
     return hex_text(raw);
 }
 
-std::string data_value(Reader& reader, const Token& value) {
+std::string data_value(UserScan& reader, const Token& value) {
     if (tag(value) == 0x81) return {};
-    const auto append = [&](std::string& bytes, const auto* p, auto n) {
-        bytes.append(reinterpret_cast<const char*>(p), n);
+    std::string bytes;
+    const auto read_part = [&](std::uint64_t size, BraceDump* fallback = nullptr) {
+        if (size > max_data_bytes || bytes.size() > max_data_bytes - size) limit("Users DATA field too large");
+        reader.source.read_blob(size, [&](const auto* p, auto n) {
+            const std::string_view part(reinterpret_cast<const char*>(p), n);
+            bytes += part;
+            if (fallback) fallback->hex(part);
+        });
     };
     if (const auto* blob = std::get_if<BlobLength>(&value.value)) {
-        if (blob->bytes > max_data_bytes) limit("Users DATA field too large");
-        std::string bytes;
-        bytes.reserve(static_cast<std::size_t>(blob->bytes));
-        reader.read_blob(blob->bytes, [&](const auto* p, auto n) { append(bytes, p, n); });
-        return decode_data(bytes);
+        read_part(blob->bytes);
+        auto decoded = decode_data(bytes);
+        if (reader.dump) {
+            if (valid_user_brace_text(decoded)) reader.dump.append(decoded);
+            else reader.dump.hex(bytes);
+        }
+        return decoded;
     }
     if (!(value.flags & 0x40)) corrupt("expected Users DATA blob");
-    std::string bytes;
-    auto current = take(reader);
+    // Defer the interior until decoding is known to succeed. Its fallback
+    // must not exhaust the real output budget if the decoded text fits.
+    BraceDump fallback(static_cast<bool>(reader.dump), reader.dump.remaining());
+    BraceDump shell(static_cast<bool>(reader.dump), reader.dump.remaining());
+    std::optional<std::size_t> decoded_at;
+    bool replaceable = true;
+    auto current = take(reader, false);
     std::size_t depth = 1;
     for (;;) {
         if (current.flags & 0x20) {
             if (--depth == 0) break;
         }
         if (current.flags & 0x40 && ++depth > max_depth) limit("Users nesting limit exceeded");
+        fallback.token(current);
         if (const auto* blob = std::get_if<BlobLength>(&current.value)) {
-            if (blob->bytes > max_data_bytes || bytes.size() > max_data_bytes - blob->bytes)
-                limit("Users DATA field too large");
-            bytes.reserve(bytes.size() + static_cast<std::size_t>(blob->bytes));
-            reader.read_blob(blob->bytes, [&](const auto* p, auto n) { append(bytes, p, n); });
+            // Subsequent simple byte fragments are part of the same value.
+            // Don't collapse fragments whose own tokens change scope.
+            if (!decoded_at) {
+                shell.token(current);
+                decoded_at = shell.text().size();
+            } else if (current.flags & 0x60) {
+                replaceable = false;
+            }
+            read_part(blob->bytes, &fallback);
+        } else {
+            shell.token(current);
         }
-        current = take(reader);
+        current = take(reader, false);
     }
-    return decode_data(bytes);
+    auto decoded = decode_data(bytes);
+    if (reader.dump) {
+        if (replaceable && shell && decoded_at && valid_user_brace_text(decoded)) {
+            const auto framing = shell.text();
+            reader.dump.append(framing.substr(0, *decoded_at));
+            reader.dump.append(decoded);
+            reader.dump.append(framing.substr(*decoded_at));
+        } else {
+            reader.dump.append_dump(fallback);
+        }
+        // A2 is both a close and the literal `,1`; neither part is lost.
+        reader.dump.token(current);
+    }
+    return decoded;
 }
 
 struct Field {
@@ -186,7 +295,7 @@ struct Field {
 };
 // A nullable field is a 0x81 (NULL) or 0x82 (value follows) marker. Rare writers
 // omit the marker for the last numeric column, so a bare value token is accepted.
-Field next_field(Reader& reader) {
+Field next_field(UserScan& reader) {
     auto marker = take(reader);
     if (marker.flags & 0x20) return {true, false, std::move(marker)};
     if (tag(marker) == 0x81) return {};
@@ -194,12 +303,18 @@ Field next_field(Reader& reader) {
     return {false, true, std::move(marker)};
 }
 
-void discard(Reader& reader, const Token& token) {
-    if (const auto* blob = std::get_if<BlobLength>(&token.value)) reader.read_blob(blob->bytes, {});
+void discard(UserScan& reader, const Token& token) {
+    if (const auto* blob = std::get_if<BlobLength>(&token.value)) {
+        Sink sink;
+        if (reader.dump) sink = [&](const auto* bytes, auto size) {
+            reader.dump.hex({reinterpret_cast<const char*>(bytes), size});
+        };
+        reader.source.read_blob(blob->bytes, sink);
+    }
 }
 // Skips columns until the row's closing token, which is returned. Tracks nesting
 // so a blob column (0xc1 ... 0xa2/0x20) is skipped as one unit.
-Token row_close(Reader& reader) {
+Token row_close(UserScan& reader) {
     auto current = take(reader);
     std::size_t depth = 1;
     for (;;) {
@@ -224,19 +339,6 @@ std::string utf8(const std::u16string& text) {
     return result;
 }
 
-std::string csv_quoted(const std::string& bytes) {
-    if (bytes.find_first_of(",\"\r\n") == std::string::npos) return bytes;
-    std::string quoted;
-    quoted.reserve(bytes.size() + 2);
-    quoted.push_back('"');
-    for (const auto c : bytes) {
-        if (c == '"') quoted.push_back('"');
-        quoted.push_back(c);
-    }
-    quoted.push_back('"');
-    return quoted;
-}
-std::string csv_field(const std::u16string& field) { return csv_quoted(utf8(field)); }
 std::string csv_number(const std::optional<std::int64_t>& number) {
     return number ? std::to_string(*number) : std::string{};
 }
@@ -245,14 +347,22 @@ std::string csv_bool(const std::optional<bool>& value) {
 }
 }
 
-std::vector<UserRow> read_users(Reader& reader, FolderBoundary boundary, const std::function<void()>& checkpoint) {
+std::vector<UserRow> read_users(Reader& source, FolderBoundary boundary, const std::function<void()>& checkpoint,
+                                std::optional<std::string>* brace_dump) {
+    if (brace_dump) brace_dump->reset();
     if (boundary != FolderBoundary::users && boundary != FolderBoundary::users_spr) return {};
-    reader.set_byte_budget(byte_budget);
-    struct Reset { Reader& reader; ~Reset() { reader.set_byte_budget({}); } } reset{reader};
+    BraceDump dump(brace_dump != nullptr);
+    dump.append(boundary == FolderBoundary::users_spr ? "\xef\xbb\xbf{\"UsersSpr\"" : "\xef\xbb\xbf{\"Users\"");
+    UserScan reader{source, dump};
+    source.set_byte_budget(byte_budget);
+    struct Reset { Reader& reader; ~Reset() { reader.set_byte_budget({}); } } reset{source};
     expect(take(reader), 0xc1);
     std::vector<UserRow> rows;
     auto row = take(reader);
-    if (tag(row) == 0x20) return rows;  // Empty section.
+    if (tag(row) == 0x20) {
+        if (brace_dump) dump.finish(*brace_dump);
+        return rows;
+    }
     if (tag(row) != 0xc2) corrupt("bad first Users row");
     for (;;) {
         if (rows.size() >= max_rows) limit("Users row count exceeded");
@@ -292,29 +402,31 @@ std::vector<UserRow> read_users(Reader& reader, FolderBoundary boundary, const s
     }
     expect(row, 0x20);
     expect(take(reader), 0x20);
+    if (brace_dump) dump.finish(*brace_dump);
     return rows;
 }
 
 std::string users_csv(const std::vector<UserRow>& rows, bool users_spr) {
     std::string out = "\xEF\xBB\xBF" "Id,Name,Descr,OsName,Changed,RolesId,Show,Data";
     if (users_spr) out += ",EAuth,AdmRole,UssPrh";
+    else append_user_data_header(out);
     out += "\r\n";
     for (const auto& row : rows) {
-        out += csv_field(row.id);
+        append_csv_field(out, utf8(row.id));
         out.push_back(',');
-        out += csv_field(row.name);
+        append_csv_field(out, utf8(row.name));
         out.push_back(',');
-        out += csv_field(row.descr);
+        append_csv_field(out, utf8(row.descr));
         out.push_back(',');
-        out += csv_field(row.os_name);
+        append_csv_field(out, utf8(row.os_name));
         out.push_back(',');
-        out += csv_field(timestamp_text(row.changed));
+        append_csv_field(out, utf8(timestamp_text(row.changed)));
         out.push_back(',');
         out += csv_number(row.roles_id);
         out.push_back(',');
         out += csv_bool(row.show);
         out.push_back(',');
-        out += csv_quoted(row.data);
+        append_csv_field(out, row.data);
         if (users_spr) {
             out.push_back(',');
             out += csv_bool(row.eauth);
@@ -322,6 +434,8 @@ std::string users_csv(const std::vector<UserRow>& rows, bool users_spr) {
             out += csv_bool(row.adm_role);
             out.push_back(',');
             out += csv_number(row.uss_prh);
+        } else {
+            append_user_data_fields(out, row.data);
         }
         out += "\r\n";
     }

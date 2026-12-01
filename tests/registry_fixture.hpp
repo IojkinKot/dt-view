@@ -14,7 +14,8 @@ inline void text16(Bytes& out, std::u16string_view text) {
     le(out, text.size(), width);
     for (const auto c : text) le(out, c, 2);
 }
-inline void user_row(Bytes& out, bool first, const Guid& guid, std::u16string_view name, std::u16string_view descr) {
+inline void user_row(Bytes& out, bool first, const Guid& guid, std::u16string_view name, std::u16string_view descr,
+                     std::string_view data = "user-blob") {
     out.push_back(first ? 0xc2 : 0xe2);
     out.push_back(0x95);
     out.insert(out.end(), guid.begin(), guid.end());
@@ -27,7 +28,7 @@ inline void user_row(Bytes& out, bool first, const Guid& guid, std::u16string_vi
     out.insert(out.end(), {0x82, 0x84});                  // column 6 (ROLESID): 3
     out.insert(out.end(), {0x82, 0x82});                  // column 7 (SHOW): true
     out.insert(out.end(), {0x82, 0xc1});                  // column 8 (DATA): blob open
-    byte_value(out, 0x9a, "user-blob");        // column 8: blob bytes
+    byte_value(out, 0x9a, data);               // column 8: blob bytes
     out.push_back(0x20);                       // column 8: blob close
 }
 inline void users_section(Bytes& out, std::string_view name,
