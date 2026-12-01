@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows x86 and x64
+    runs-on: windows-2022
+    outputs:
+      filename: ${{ steps.package.outputs.filename }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build, test and package
+        id: package
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $work = Join-Path $env:RUNNER_TEMP ('dtview-' + [guid]::NewGuid().ToString('N'))
+          $stage = Join-Path $work 'staging'
+          foreach ($preset in 'x86', 'x64') {
+            cmake --preset $preset
+            $versionLine = Select-String -LiteralPath "build/$preset/CMakeCache.txt" -Pattern '^CMAKE_PROJECT_VERSION:STATIC=(\d+(?:\.\d+){0,3})$'
+            if (!$versionLine) { throw 'CMake project version not found.' }
+            $version = $versionLine.Matches[0].Groups[1].Value
+            if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+              throw "Tag $env:GITHUB_REF_NAME does not match the CMake project version (expected v$version)."
+            }
+            cmake --build --preset $preset
+            ctest --preset $preset --output-on-failure --no-tests=error
+            cmake --install "build/$preset" --config Release --prefix $stage
+          }
+
+          $filename = "dtview-$version.zip"
+          $zip = Join-Path $work $filename
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+
+          $expected = @(
+            'dtview.wcx', 'dtview.wcx64', 'dtview.ini', 'pluginst.inf', 'README.md',
+            'LICENSE-zlib.txt', 'LICENSE-v8unpack.txt',
+            'docs/dt-folder-format.md', 'docs/dt-cf-format.md', 'docs/dt-cfe-format.md'
+          )
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entries = @($archive.Entries | Where-Object Name | ForEach-Object { $_.FullName.Replace('\', '/') })
+            if ($entries.Count -ne $expected.Count -or (Compare-Object -ReferenceObject $expected -DifferenceObject $entries -CaseSensitive)) {
+              throw "Unexpected ZIP contents: $($entries -join ', ')"
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          "filename=$filename" >> $env:GITHUB_OUTPUT
+          "path=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Upload installer ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: dtview-windows
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download installer ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: dtview-windows
+          path: release
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_FILENAME: ${{ needs.build.outputs.filename }}
+        run: gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- "$GITHUB_REF_NAME" "release/$PACKAGE_FILENAME"
