@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(dtview VERSION 1.0.4 LANGUAGES C CXX)
+project(dtview VERSION 1.0.5 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "DT View requires the Microsoft C++ toolchain on Windows.")
 endif()
